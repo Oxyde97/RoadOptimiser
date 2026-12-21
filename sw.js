@@ -3,7 +3,7 @@
  * Cache de la coquille applicative + CDN pour un usage hors-ligne.
  */
 
-const VERSION = 'roadoptimizur-v5-11-5';
+const VERSION = 'roadoptimizur-v5-11-6';
 const CORE = [
   './',
   './index.html',

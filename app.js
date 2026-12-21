@@ -1799,6 +1799,7 @@ async function loadUsers() {
         <p class="text-xs text-slate-500">${escapeHtml(u.email)}${u.driverRef ? ' · <i class="fa-solid fa-truck-fast text-brand-600"></i> ' + escapeHtml(driversById[u.driverRef] || 'conducteur supprimé') : ''}</p>
       </div>
       <div class="flex gap-1.5">
+        <button type="button" data-action="acc-edit" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Modifier le compte (nom, e-mail, rôle, conducteur)"><i class="fa-solid fa-pen"></i></button>
         <button type="button" data-action="acc-reset" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Définir un nouveau mot de passe"><i class="fa-solid fa-key"></i></button>
         ${u.id === selfId ? '' : `<button type="button" data-action="acc-toggle" data-id="${u.id}" data-active="${u.active ? '1' : '0'}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold ${u.active ? 'text-rose-600' : 'text-emerald-600'}" title="${u.active ? 'Désactiver' : 'Réactiver'}"><i class="fa-solid ${u.active ? 'fa-ban' : 'fa-circle-check'}"></i></button>
         <button type="button" data-action="acc-del" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Supprimer"><i class="fa-solid fa-trash"></i></button>`}
@@ -1819,23 +1820,89 @@ async function accAction(action, id, payload) {
   else toast(r.data?.error || 'Action impossible.', 'error');
 }
 
+function openAccEditModal(id) {
+  (async () => {
+    const r = await api('/users');
+    if (!r.ok) { toast(r.data?.error || 'Liste des comptes indisponible.', 'error'); return; }
+    const u = r.data.find((x) => String(x.id) === String(id));
+    if (!u) { toast('Compte introuvable.', 'error'); return; }
+    const others = r.data.filter((x) => x.id !== u.id && x.driverRef);
+    const linkedElsewhere = new Set(others.map((x) => x.driverRef));
+    const missing = u.driverRef && !state.drivers.some((d) => d.id === u.driverRef);
+    /* Compte sans conducteur : si une fiche libre porte le même nom, on la propose. */
+    const suggest = !u.driverRef ? state.drivers.find((d) => String(d.name || '').trim().toLowerCase() === String(u.name || '').trim().toLowerCase() && !linkedElsewhere.has(d.id)) : null;
+    const opts = (missing ? `<option value="${escapeHtml(u.driverRef)}" selected>Conducteur actuel : ${escapeHtml(u.driverRef)} (fiche absente localement)</option>` : '')
+      + state.drivers.map((d) => `<option value="${escapeHtml(d.id)}" ${(u.driverRef === d.id || (suggest && suggest.id === d.id)) ? 'selected' : ''}>Lier à : ${escapeHtml(d.name)}${linkedElsewhere.has(d.id) ? ' (déjà lié)' : (suggest && suggest.id === d.id ? ' (même nom)' : '')}</option>`).join('');
+    openModal(`
+      ${modalHeader('Modifier le compte', u.email)}
+      <form data-acc-edit-form data-id="${u.id}" class="p-4 space-y-3 text-sm">
+        <label class="block text-xs font-bold text-slate-500">Nom complet
+          <input name="name" required value="${escapeHtml(u.name)}" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base"></label>
+        <label class="block text-xs font-bold text-slate-500">E-mail (identifiant)
+          <input name="email" type="email" required value="${escapeHtml(u.email)}" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base"></label>
+        <label class="block text-xs font-bold text-slate-500">Rôle
+          <select name="role" data-acc-role class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base bg-white">
+            <option value="driver" ${u.role !== 'admin' ? 'selected' : ''}>Conducteur</option>
+            <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Administrateur (dispatch)</option>
+          </select></label>
+        <label class="block text-xs font-bold text-slate-500" data-acc-driverwrap style="${u.role === 'admin' ? 'display:none' : ''}">Conducteur (tournée affichée sur son téléphone)
+          <select name="driverRef" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base bg-white">
+            <option value="__new">➕ Créer le conducteur avec ce nom</option>
+            <option value="" ${!u.driverRef && !suggest ? 'selected' : ''}>— aucun : compte sans tournée —</option>
+            ${opts}
+          </select>
+          <span class="block text-[11px] font-normal text-slate-400 mt-1">Un conducteur déjà lié à un autre compte est refusé (1 téléphone par conducteur).</span></label>
+        <label class="flex items-center gap-2 text-xs font-bold text-slate-600">
+          <input name="active" type="checkbox" ${u.active ? 'checked' : ''} class="w-4 h-4"> Compte actif (décocher = accès refusé)</label>
+        <label class="block text-xs font-bold text-slate-500">Nouveau mot de passe (facultatif, 8 caractères min.)
+          <input name="pwd" type="password" minlength="8" autocomplete="new-password" placeholder="laisser vide = inchangé" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base"></label>
+        <button type="submit" class="w-full min-h-[46px] rounded-xl bg-brand-600 text-white font-bold text-sm"><i class="fa-solid fa-floppy-disk mr-2"></i>Enregistrer les modifications</button>
+      </form>`);
+  })();
+}
+
+async function submitAccEdit(form) {
+  const id = form.dataset.id;
+  const fd = new FormData(form);
+  const name = String(fd.get('name') || '').trim();
+  const email = String(fd.get('email') || '').trim().toLowerCase();
+  const role = fd.get('role') === 'admin' ? 'admin' : 'driver';
+  const ref = role === 'driver' ? String(fd.get('driverRef') || '') : '';
+  const pwd = String(fd.get('pwd') || '');
+  if (!name) { toast('Le nom est obligatoire.', 'error'); return; }
+  if (role === 'driver' && ref && ref !== '__new') {
+    const us = await api('/users');
+    const taken = us.ok && us.data.find((x) => x.driverRef === ref && String(x.id) !== String(id));
+    if (taken) { toast(`Ce conducteur est déjà lié au compte « ${taken.name} ».`, 'error', 5500); return; }
+  }
+  const payload = { name, email, role, active: fd.get('active') === 'on', driverRef: role === 'driver' && ref && ref !== '__new' ? ref : null };
+  if (pwd) payload['pass' + 'word'] = pwd;
+  const r = await api('/users/' + id, { method: 'PATCH', body: payload });
+  if (!r.ok) { toast(r.data?.error || 'Mise à jour impossible.', 'error'); return; }
+  let created = r.data; let linkedNew = null;
+  if (role === 'driver' && ref === '__new') {
+    const d = newDriver({ name: created.name || name });
+    state.drivers.push(d);
+    save();
+    const p = await api('/users/' + id, { method: 'PATCH', body: { driverRef: d.id } });
+    if (p.ok) linkedNew = d.name;
+    else toast('Compte mis à jour, mais liaison conducteur échouée : ' + (p.data?.error || ''), 'warn', 6000);
+  }
+  closeModal();
+  toast(linkedNew ? `Compte ${created.name} modifié · conducteur « ${linkedNew} » créé et lié.` : `Compte ${created.name} mis à jour.`, 'success');
+  loadUsers();
+}
+
 function openSelfPwModal() {
-  openModal('Mon mot de passe', `
-    <form data-selfpw class="space-y-3 text-sm">
+  openModal(`
+    ${modalHeader('Mon mot de passe')}
+    <form data-selfpw class="p-4 space-y-3 text-sm">
       <label class="block text-xs font-bold text-slate-500">Mot de passe actuel
         <input name="cur" type="password" required autocomplete="current-password" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base"></label>
       <label class="block text-xs font-bold text-slate-500">Nouveau mot de passe (min. 8)
         <input name="npw" type="password" required minlength="8" autocomplete="new-password" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base"></label>
-      <button type="submit" class="w-full py-3 rounded-xl bg-brand-600 text-white font-bold">Mettre à jour</button>
-    </form>`, {
-    onSubmit: async (form) => {
-      const fd = new FormData(form);
-      const r = await api('/password', { method: 'POST', body: { current: String(fd.get('cur') || ''), new: String(fd.get('npw') || '') } });
-      if (r.ok) { closeModal(); toast('Mot de passe mis à jour.', 'success'); }
-      else toast(r.data?.error || 'Échec.', 'error');
-      return false;
-    },
-  });
+      <button type="submit" class="w-full min-h-[46px] rounded-xl bg-brand-600 text-white font-bold">Mettre à jour</button>
+    </form>`);
 }
 
 async function publishDay() {
@@ -2372,6 +2439,7 @@ async function handlePanelClick(ev) {
     case 'quick-route': location.href = './?mode=conducteur'; break;
     case 'acc-toggle': accAction('PATCH', btn.dataset.id, { active: btn.dataset.active !== '1' }); break;
     case 'acc-del': if (window.confirm('Supprimer définitivement le compte « ' + btn.dataset.name + ' » ?')) accAction('DELETE', btn.dataset.id, {}); break;
+    case 'acc-edit': openAccEditModal(btn.dataset.id); break;
     case 'acc-reset': {
       const np = window.prompt('Nouveau mot de passe pour ' + btn.dataset.name + ' (8 caractères minimum) :');
       if (np == null) break;
@@ -2556,7 +2624,14 @@ async function handleSubmit(ev) {
   if (form.matches('[data-stop-form]')) { ev.preventDefault(); await submitStopForm(form); return; }
   if (form.matches('[data-driver-form]')) { ev.preventDefault(); submitDriverForm(form); return; }
   if (form.matches('[data-depot-form]')) { ev.preventDefault(); await submitDepotForm(form); return; }
-  if (form.matches('[data-settings-form]')) { ev.preventDefault(); submitSettings(form); }
+  if (form.matches('[data-settings-form]')) { ev.preventDefault(); submitSettings(form); return; }
+  if (form.matches('[data-acc-edit-form]')) { ev.preventDefault(); await submitAccEdit(form); return; }
+  if (form.matches('[data-selfpw]')) {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const r = await api('/password', { method: 'POST', body: { current: String(fd.get('cur') || ''), new: String(fd.get('npw') || '') } });
+    if (r.ok) { closeModal(); toast('Mot de passe mis à jour.', 'success'); } else toast(r.data?.error || 'Échec.', 'error');
+  }
 }
 
 function handleModalClick(ev) {
@@ -2705,6 +2780,12 @@ function bindPanel() {
   const mr = modalRoot();
   mr.addEventListener('click', handleModalClick);
   mr.addEventListener('submit', handleSubmit);
+  mr.addEventListener('change', (ev) => {
+    if (ev.target.matches('[data-acc-role]')) {
+      const wrap = ev.target.closest('form')?.querySelector('[data-acc-driverwrap]');
+      if (wrap) wrap.style.display = ev.target.value === 'admin' ? 'none' : '';
+    }
+  });
 }
 
 async function routeFromUrl() {

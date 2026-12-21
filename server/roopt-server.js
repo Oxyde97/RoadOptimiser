@@ -176,7 +176,7 @@ async function handleApi(req, res, url, user, ip) {
   const p = url.pathname, m = req.method;
 
   if (p === '/api/health' && m === 'GET')
-    return { code: 200, obj: { ok: true, service: 'roopt-api', version: '4.1', users: db.prepare('SELECT COUNT(*) c FROM users').get().c, live: wsClients.size } };
+    return { code: 200, obj: { ok: true, service: 'roopt-api', version: '4.2', users: db.prepare('SELECT COUNT(*) c FROM users').get().c, live: wsClients.size } };
 
   if (p === '/api/login' && m === 'POST') {
     const b = await readBody(req);
@@ -233,6 +233,13 @@ async function handleApi(req, res, url, user, ip) {
       db.prepare('UPDATE users SET active = ? WHERE id = ?').run(b.active ? 1 : 0, t.id);
     }
     if (b.name) db.prepare('UPDATE users SET name = ? WHERE id = ?').run(String(b.name).slice(0, 60), t.id);
+    if (b.email !== undefined) {
+      const em = String(b.email || '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return { code: 400, obj: { error: 'Email invalide.' } };
+      const other = db.prepare('SELECT id FROM users WHERE email = ? AND id <> ?').get(em, t.id);
+      if (other) return { code: 409, obj: { error: 'Email deja utilise.' } };
+      db.prepare('UPDATE users SET email = ? WHERE id = ?').run(em, t.id);
+    }
     if ('driverRef' in b) db.prepare('UPDATE users SET driver_ref = ? WHERE id = ?').run(b.driverRef || null, t.id);
     if (b.role && [ 'admin', 'driver' ].includes(b.role)) db.prepare('UPDATE users SET role = ? WHERE id = ?').run(b.role, t.id);
     if (b.password) { if (String(b.password).length < 8) return { code: 400, obj: { error: 'Mot de passe trop court.' } }; db.prepare('UPDATE users SET pass = ? WHERE id = ?').run(hashPass(b.password), t.id); }
