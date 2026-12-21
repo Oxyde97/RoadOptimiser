@@ -1800,7 +1800,6 @@ async function loadUsers() {
       </div>
       <div class="flex gap-1.5">
         <button type="button" data-action="acc-edit" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Modifier le compte (nom, e-mail, rôle, conducteur)"><i class="fa-solid fa-pen"></i></button>
-        <button type="button" data-action="acc-reset" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Définir un nouveau mot de passe"><i class="fa-solid fa-key"></i></button>
         ${u.id === selfId ? '' : `<button type="button" data-action="acc-toggle" data-id="${u.id}" data-active="${u.active ? '1' : '0'}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold ${u.active ? 'text-rose-600' : 'text-emerald-600'}" title="${u.active ? 'Désactiver' : 'Réactiver'}"><i class="fa-solid ${u.active ? 'fa-ban' : 'fa-circle-check'}"></i></button>
         <button type="button" data-action="acc-del" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Supprimer"><i class="fa-solid fa-trash"></i></button>`}
       </div>
@@ -2440,13 +2439,6 @@ async function handlePanelClick(ev) {
     case 'acc-toggle': accAction('PATCH', btn.dataset.id, { active: btn.dataset.active !== '1' }); break;
     case 'acc-del': if (window.confirm('Supprimer définitivement le compte « ' + btn.dataset.name + ' » ?')) accAction('DELETE', btn.dataset.id, {}); break;
     case 'acc-edit': openAccEditModal(btn.dataset.id); break;
-    case 'acc-reset': {
-      const np = window.prompt('Nouveau mot de passe pour ' + btn.dataset.name + ' (8 caractères minimum) :');
-      if (np == null) break;
-      if (np.length < 8) { toast('Mot de passe trop court (8 min).', 'error'); break; }
-      accAction('PATCH', btn.dataset.id, { ['pass' + 'word']: np });
-      break;
-    }
     case 'acc-selfpw': openSelfPwModal(); break;
     case 'scan-stop':
       /* Une étiquette contient plusieurs codes : on privilégie l'Aztec/GEPIR
