@@ -1713,8 +1713,13 @@ function renderAccounts() {
         <label class="text-xs font-bold text-slate-500">Mot de passe (min. 8)<input name="pwd" type="password" required minlength="8" autocomplete="new-password" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base"></label>
         <label class="text-xs font-bold text-slate-500">Rôle
           <select name="role" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base bg-white"><option value="driver">Conducteur</option><option value="admin">Administrateur (dispatch)</option></select></label>
-        <label class="text-xs font-bold text-slate-500 sm:col-span-2">Conducteur lié (tournée affichée sur son téléphone)
-          <select name="driverRef" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base bg-white"><option value="">— aucun —</option>${state.drivers.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join('')}</select></label>
+        <label class="text-xs font-bold text-slate-500 sm:col-span-2" data-bo-driverref>Conducteur (tournée affichée sur son téléphone)
+          <select name="driverRef" class="mt-1 w-full px-3 py-2.5 border border-slate-300 rounded-lg text-base bg-white">
+            <option value="__new" selected>➕ Créer le conducteur avec ce nom (recommandé)</option>
+            <option value="">— aucun : compte sans tournée —</option>
+            ${state.drivers.map((d) => `<option value="${escapeHtml(d.id)}">Lier à : ${escapeHtml(d.name)}</option>`).join('')}
+          </select>
+          <span class="block text-[11px] font-normal text-slate-400 mt-1">« Créer le conducteur » ajoute automatiquement la fiche conducteur (onglet Conducteurs) et la relie au compte — inutile de la créer à part.</span></label>
         <div class="sm:col-span-2"><button type="submit" class="w-full py-3 rounded-xl bg-brand-600 text-white font-bold text-sm"><i class="fa-solid fa-user-plus mr-2"></i>Créer le compte</button></div>
       </form>
     </details>
@@ -1725,18 +1730,54 @@ function renderAccounts() {
   </div>`;
   loadUsers(); loadAudit();
   const form = panel().querySelector('[data-bo-create]');
+  const roleSel = form?.querySelector('[name=role]');
+  const refSel = form?.querySelector('[name=driverRef]');
+  const refWrap = form?.querySelector('[data-bo-driverref]');
+  /* Rôle conducteur → la fiche conducteur est créée/liée dans le même geste ;
+   * rôle admin → pas de conducteur (champ masqué). */
+  const syncRoleMode = () => {
+    if (!form || !roleSel || !refSel || !refWrap) return;
+    const isDriver = roleSel.value !== 'admin';
+    refWrap.style.display = isDriver ? '' : 'none';
+    if (!isDriver) refSel.value = '';
+    else if (!refSel.value) refSel.value = '__new';
+  };
+  roleSel?.addEventListener('change', syncRoleMode);
+  syncRoleMode();
   form?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    const email = String(fd.get('email') || '').trim().toLowerCase();
+    const role = fd.get('role') === 'admin' ? 'admin' : 'driver';
+    const ref = role === 'driver' ? String(fd.get('driverRef') || '') : '';
+    const makeNew = role === 'driver' && ref === '__new';
+    if (role === 'driver' && ref && !makeNew) {
+      /* Un seul téléphone par conducteur : on refuse de lier un conducteur déjà pris. */
+      const us = await api('/users');
+      const taken = us.ok && us.data.find((u) => u.driverRef === ref);
+      if (taken) { toast(`Ce conducteur est déjà lié au compte « ${taken.name} ».`, 'error', 5500); return; }
+    }
     const r = await api('/users', { method: 'POST', body: {
-      name: String(fd.get('name') || '').trim(),
-      email: String(fd.get('email') || '').trim().toLowerCase(),
-      role: fd.get('role') === 'admin' ? 'admin' : 'driver',
-      driverRef: fd.get('driverRef') || null,
+      name, email, role,
+      driverRef: role === 'driver' && !makeNew ? (ref || null) : null,
       ['pass' + 'word']: String(fd.get('pwd') || ''),
     } });
-    if (r.ok) { toast(`Compte ${r.data.name} créé.`, 'success'); form.reset(); loadUsers(); }
-    else toast(r.data?.error || 'Création impossible.', 'error');
+    if (!r.ok) { toast(r.data?.error || 'Création impossible.', 'error'); return; }
+    let created = r.data;
+    let linked = null;
+    if (makeNew) {
+      const d = newDriver({ name: created.name || name });
+      state.drivers.push(d);
+      save();
+      const p = await api('/users/' + created.id, { method: 'PATCH', body: { driverRef: d.id } });
+      if (p.ok) { created = p.data; linked = d.name; }
+      else toast('Compte créé, mais liaison conducteur échouée : ' + (p.data?.error || ''), 'warn', 6000);
+    }
+    toast(linked ? `Compte ${created.name} créé · conducteur « ${linked} » créé et lié.` : `Compte ${created.name} créé.`, 'success');
+    form.reset();
+    syncRoleMode();
+    loadUsers();
   });
 }
 
