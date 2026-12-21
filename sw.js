@@ -3,7 +3,7 @@
  * Cache de la coquille applicative + CDN pour un usage hors-ligne.
  */
 
-const VERSION = 'roadoptimizur-v5-9-0';
+const VERSION = 'roadoptimizur-v5-10-0';
 const CORE = [
   './',
   './index.html',
@@ -20,6 +20,7 @@ const CORE = [
   './icons/apple-touch-icon.png',
   './app.js',
   './auth.js',
+  './live.js',
   './driver-server.js',
   './storage.js',
   './routing.js',

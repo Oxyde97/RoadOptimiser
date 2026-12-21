@@ -383,13 +383,16 @@ export function initDriverView(state, driverId, opts = {}) {
   };
 }
 
-/** Lien de partage de suivi client (SMS / e-mail pré-remplis). */
-export function trackingLinks(stop) {
-  const url = `${location.origin}${location.pathname}?track=${encodeURIComponent(stop.id)}`;
+/** Lien de partage de suivi client (SMS / e-mail pré-remplis). Code à 4 chiffres obligatoire côté serveur. */
+export function trackingLinks(stop, code = '') {
+  const params = new URLSearchParams({ track: stop.id });
+  if (code) params.set('code', code);
+  const url = `${location.origin}${location.pathname}?${params.toString()}`;
   const eta = stop.eta ? new Date(stop.eta).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : '—';
-  const msg = `Bonjour ${stop.name || ''}, votre livraison est prévue vers ${eta}. Suivez-la ici : ${url}`;
+  const msg = `Bonjour ${stop.name || ''}, votre livraison est prévue vers ${eta}. Suivez-la ici : ${url}${code ? ` (code : ${code})` : ''}`;
   return {
     url,
+    code,
     sms: `sms:${encodeURIComponent(stop.phone || '')}?body=${encodeURIComponent(msg)}`,
     mailto: `mailto:${encodeURIComponent(stop.email || '')}?subject=${encodeURIComponent('Suivi de votre livraison')}&body=${encodeURIComponent(msg)}`,
     message: msg,

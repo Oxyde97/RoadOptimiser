@@ -14,7 +14,7 @@ Le HTTPS est fourni par le **Tailscale Funnel** du NAS (certificat Let's Encrypt
 Connexion → **Comptes** (back-office). Onglets, de gauche à droite : **Commandes · Tournées · Conducteurs · Planning · Analytics · Comptes · Suivi · Réglages**.
 - Gère les comptes chauffeurs (création, rôles, mot de passe, **liaison compte↔conducteur**, désactivation, audit)
 - Saisit/importe les commandes, planifie la semaine, optimise, publie chaque journée avec **📡 Publier**
-- **Suivi temps réel** (onglet Suivi) : une carte par conducteur — progression X/Y, arrêt en cours, position GPS + vitesse, inactivité > 15 min, bouton « Voir » → recentrage carte ; rafraîchi toutes les 15 s. Fonctionne aussi pour les tournées créées par le chauffeur lui-même
+- **Suivi temps réel** (onglet Suivi) : une carte par conducteur — progression X/Y, arrêt en cours, position GPS + vitesse, inactivité > 15 min, bouton « Voir » → recentrage carte ; **export CSV** du suivi ; rafraîchi en direct par WebSocket (repli 15 s). Fonctionne aussi pour les tournées créées par le chauffeur lui-même
 - Retours clients (`/?feedback=`), suivi public (`/?track=`), journal d'audit complet
 
 ### Chauffeur
@@ -47,7 +47,9 @@ Réglages → « Dépôt de départ » : adresse géocodée via **Nominatim avec
 
 ## Backend (`server/roopt-server.js`)
 Node.js 24 **zéro dépendance npm** : `node:http`, `node:sqlite`, `node:crypto` (scrypt + HMAC JWT).
-- Routes : `POST /api/login` · `GET /api/me` · `POST /api/password` · `GET|POST /api/users` · `PATCH|DELETE /api/users/:id` (admin) · `POST /api/publish` (admin) · `POST /api/tour-save` · `POST /api/position` · `GET /api/my-tour` · `GET /api/my-week` · `GET /api/next-tour` · `GET /api/live` (admin) · `POST /api/stop-status` · `GET /api/retours` · `GET /api/audit` (admin) · `GET|POST /api/ws` (admin) · `GET /api/health` · statiques `./`
+- Routes : `POST /api/login` · `GET /api/me` · `POST /api/password` · `GET|POST /api/users` · `PATCH|DELETE /api/users/:id` (admin) · `POST /api/publish` (admin) · `POST /api/tour-save` · `POST /api/position` · `GET /api/my-tour` · `GET /api/my-week` · `GET /api/next-tour` · `GET /api/live` (admin) · `POST /api/stop-status` · `GET /api/retours` · `GET /api/audit` (admin) · `GET|POST /api/ws` (admin) · `GET /api/track-code` (auth) · `POST /api/track` (public, code 4 chiffres) · `GET /api/health` · statiques `./`
+- **Temps réel** : WebSocket natif zéro dépendance sur `GET /api/ws-live?token=<jwt>` (handshake + trames maison, heartbeat 30 s). Le serveur pousse `publish` (aux chauffeurs), `tour` / `status` / `position` / `ws` (aux admins). Les sondages 60 s / 15 s restent en secours si le canal tombe.
+- **Garde-fous anti-perte de données** : `POST /api/ws` refuse (409 + `requireConfirm`) un espace de travail appauvri de plus de moitié alors que le serveur en contient ≥ 3 éléments (arrêts/conducteurs) ; les instantanés précédents sont archivés dans `ws_history` (10 derniers). `POST /api/tour-save` refuse (409) le vidage complet d'une tournée de ≥ 2 arrêts sans `force:true` (l'app demande confirmation). `stop-status` accepte `pending` (annuler) et reporte le statut dans le payload de la tournée (`my-week` reste cohérent).
 - SQLite : `users`, `tours(date, driver_id, payload, updated)` (upsert), `ws_snapshots(key='admin')`, `positions`, `updates`, `events` (audit)
 - **`data/secret`** : clé HMAC des jetons — ne jamais supprimer. Sauvegarde = dossier `data/`
 - Sécurité : scrypt sel unique, jetons 30 j signés, sélecteurs paramétrés, anti brute-force, taille snapshot plafonnée (1,5 Mo)
@@ -64,6 +66,7 @@ Node.js 24 **zéro dépendance npm** : `node:http`, `node:sqlite`, `node:crypto`
 | `index.html` | Coquille, 8 onglets, styles mobile-first (`pointer:coarse`) |
 | `app.js` | Planificateur, routeur post-login, scopes chauffeur, sync ws/tour-save/live, bandeau, impression |
 | `auth.js` | Gate obligatoire, login/logout, résolution auto de l'API (relatif puis `hostname:8080`) |
+| `live.js` | Canal temps réel WebSocket (reconnexion auto, backoff 1→30 s) |
 | `driver-server.js` | Vue terrain rapide chauffeur connectée (statuts, navigation, hors-ligne) |
 | `storage.js` | Contrat `localStorage` `roadoptimizur.v3` (version, settings, drivers, stops, planning, history), JSON/CSV, utilitaires dates/CP |
 | `routing.js` | Géocodage Nominatim→Photon (cache + 1 req/s), OSRM auto, Valhalla truck/bike/pedestrian, matrices, repli haversine |
@@ -95,13 +98,13 @@ Signature tactile (canvas), photos compressées (max 6), formulaire POD configur
 Feuille de route A4 par conducteur (arrêts, créneaux, téléphone, notes, cases « fait »), puis POD des arrêts terminés. Bouton Imprimer dans l'en-tête et Tournées.
 
 ## Limites assumées
-- Suivi client `?track=` = instantané actualisable (pas de push WebSocket) ; liens `?track=`/`?feedback=` publics
+- Suivi client `?track=id&code=NNNN` : page publique servie par le serveur, protégée par un **code à 4 chiffres par arrêt** (HMAC du secret serveur, anti brute-force 12 essais/min/IP), actualisée toutes les 30 s. Le formulaire d'avis `?feedback=` reste local à l'appareil (non consolidé serveur).
 - Pas de découpage automatique d'une tournée sur plusieurs jours (« dormir sur place » conserve le conducteur)
 - Édition simultanée sur deux appareils du même jour : last-write-wins (choix assumé : un téléphone par chauffeur)
 - SSO LDAP (#23), notifications SMS/e-mail automatiques (#25) : non implémentés
 
 ## Historique des versions
-v3 statique complet (scan, dépôt dynamique, PWA, mobile) · v4 comptes + backend API Docker · v4.1 gate obligatoire (admin→back-office, chauffeur→commandes) · v4.2 dépôt/geocodage carte · renommage **RoadOptimiser** + logo vectoriel · v5 planificateur chauffeur scopé + Suivi temps réel · v5.1 ordre des onglets, backup scope fiable, GPS manuel + Photon · v5.2 centralisation comptes chauffeur multi-appareils (semaine, saut auto, re-pull 60 s) · v5.3 espace de travail admin centralisé (`/api/ws`) · v5.4 autodéfense par score de richesse · v5.5 bandeau + badge de sync · v5.6 chauffeur autonome (upsert, sync à chaque édition) · v5.7 scan étiquette transporteur : le code Aztec (GEPIR) remplit nom/adresse/tél/e-mail/poids/notes du formulaire Nouvel arrêt — caméra native, fallback zxing local hors-ligne, photo et saisie manuelle.
+v3 statique complet (scan, dépôt dynamique, PWA, mobile) · v4 comptes + backend API Docker · v4.1 gate obligatoire (admin→back-office, chauffeur→commandes) · v4.2 dépôt/geocodage carte · renommage **RoadOptimiser** + logo vectoriel · v5 planificateur chauffeur scopé + Suivi temps réel · v5.1 ordre des onglets, backup scope fiable, GPS manuel + Photon · v5.2 centralisation comptes chauffeur multi-appareils (semaine, saut auto, re-pull 60 s) · v5.3 espace de travail admin centralisé (`/api/ws`) · v5.4 autodéfense par score de richesse · v5.5 bandeau + badge de sync · v5.6 chauffeur autonome (upsert, sync à chaque édition) · v5.7 scan étiquette transporteur : le code Aztec (GEPIR) remplit nom/adresse/tél/e-mail/poids/notes du formulaire Nouvel arrêt — caméra native, fallback zxing local hors-ligne, photo et saisie manuelle · v5.8/5.9 scanner durci (zxing-wasm vendorisé, tuiles + agrandissement cubique, seuil adaptatif) · **v5.10 temps réel WebSocket, suivi client par code, export CSV du Suivi, garde-fous anti-écrasement, bouton Route réparé, date admin recadrée sur aujourd'hui**.
 
 L'URL technique `/roadoptimizur/` et les clés `roadoptimizur.*` sont conservées volontairement (préserve PWA installées et données locales) ; le nom visible est RoadOptimiser.
 

@@ -35,6 +35,9 @@ export async function resolveApi() {
   return API;
 }
 
+/** Base API résolue (ex. '/api' ou 'http://lan:8080/api') — pour construire le WebSocket. */
+export function apiBase() { return API; }
+
 /** Requête API. Retourne {ok, status, data} — ne lève jamais. */
 export async function api(path, { method = 'GET', body = null, authRequired = true } = {}) {
   const headers = { 'content-type': 'application/json' };

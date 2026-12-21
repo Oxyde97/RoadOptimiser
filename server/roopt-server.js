@@ -40,6 +40,8 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS positions(
     driver_id TEXT NOT NULL, date TEXT NOT NULL, lat REAL, lng REAL, speed REAL, at TEXT NOT NULL,
     PRIMARY KEY(driver_id, date));
+  CREATE TABLE IF NOT EXISTS ws_history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, updated TEXT, at TEXT NOT NULL);
 `);
 function log(kind, detail, userId, ip) {
   try { db.prepare('INSERT INTO events(at,user_id,ip,kind,detail) VALUES(?,?,?,?,?)').run(new Date().toISOString(), userId || null, ip || '', kind, String(detail).slice(0, 300)); } catch {}
@@ -115,11 +117,66 @@ function readBody(req) {
 }
 function need(user, role) { return user && (!role || user.role === role); }
 
+/* --- Espace de travail : score de contenu (arrêts + conducteurs + jours) --- */
+function wsContent(s) {
+  if (!s || typeof s !== 'object') return 0;
+  const stops = Array.isArray(s.stops) ? s.stops.length : 0;
+  const drivers = Array.isArray(s.drivers) ? s.drivers.length : 0;
+  const dates = ((s.planning && s.planning.dates) || []).length;
+  return stops * 2 + drivers * 2 + Math.max(0, dates - 1);
+}
+
+/* --- Code de suivi client (4 chiffres) dérivé du secret serveur, par arrêt --- */
+function trackCodeFor(stopId) {
+  const h = crypto.createHmac('sha256', SECRET).update('track|' + String(stopId)).digest('hex');
+  return String(parseInt(h.slice(0, 8), 16) % 10000).padStart(4, '0');
+}
+/** Retrouve un arrêt publié (ou dans l'espace admin) + le contexte de sa tournée. */
+function findStopRecord(stopId) {
+  const id = String(stopId);
+  try {
+    const rows = db.prepare('SELECT date, driver_id, payload, updated FROM tours ORDER BY date DESC LIMIT 400').all();
+    for (const r of rows) {
+      let p; try { p = JSON.parse(r.payload); } catch { continue; }
+      const st = (p.stops || []).find((x) => String(x.id) === id);
+      if (st) return { stop: st, tour: p, date: r.date, updated: r.updated };
+    }
+  } catch {}
+  try {
+    const snap = db.prepare('SELECT data FROM ws_snapshots WHERE key = ?').get('admin');
+    if (snap) {
+      const s = JSON.parse(snap.data);
+      const st = (s.stops || []).find((x) => String(x.id) === id);
+      if (st) {
+        const d = (s.drivers || []).find((x) => String(x.id) === String(st.driverId));
+        return { stop: st, tour: { driverName: d ? d.name : '', depot: s.settings && s.settings.depot, company: s.settings && s.settings.company && s.settings.company.name }, date: st.date, updated: null, fromSnapshot: true };
+      }
+    }
+  } catch {}
+  return null;
+}
+/** Un statut donné depuis la vue terrain doit aussi mettre à jour le payload de la tournée. */
+function patchTourStopStatus(date, stopId, status, at) {
+  try {
+    const rows = db.prepare('SELECT driver_id, payload FROM tours WHERE date = ?').all(String(date));
+    for (const r of rows) {
+      let p; try { p = JSON.parse(r.payload); } catch { continue; }
+      const st = (p.stops || []).find((x) => String(x.id) === String(stopId));
+      if (!st) continue;
+      st.status = status;
+      if (status === 'pending') delete st.at; else st.at = at;
+      db.prepare('UPDATE tours SET payload = ?, updated = ? WHERE date = ? AND driver_id = ?').run(JSON.stringify(p), at, String(date), String(r.driver_id));
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 async function handleApi(req, res, url, user, ip) {
   const p = url.pathname, m = req.method;
 
   if (p === '/api/health' && m === 'GET')
-    return { code: 200, obj: { ok: true, service: 'roopt-api', version: '4.0', users: db.prepare('SELECT COUNT(*) c FROM users').get().c } };
+    return { code: 200, obj: { ok: true, service: 'roopt-api', version: '4.1', users: db.prepare('SELECT COUNT(*) c FROM users').get().c, live: wsClients.size } };
 
   if (p === '/api/login' && m === 'POST') {
     const b = await readBody(req);
@@ -171,7 +228,10 @@ async function handleApi(req, res, url, user, ip) {
     const t = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(mu[1]));
     if (!t) return { code: 404, obj: { error: 'Compte inconnu.' } };
     const b = await readBody(req);
-    if (typeof b.active === 'boolean') db.prepare('UPDATE users SET active = ? WHERE id = ?').run(b.active ? 1 : 0, t.id);
+    if (typeof b.active === 'boolean') {
+      if (t.id === user.id && !b.active) return { code: 400, obj: { error: 'Impossible de désactiver votre propre compte.' } };
+      db.prepare('UPDATE users SET active = ? WHERE id = ?').run(b.active ? 1 : 0, t.id);
+    }
     if (b.name) db.prepare('UPDATE users SET name = ? WHERE id = ?').run(String(b.name).slice(0, 60), t.id);
     if ('driverRef' in b) db.prepare('UPDATE users SET driver_ref = ? WHERE id = ?').run(b.driverRef || null, t.id);
     if (b.role && [ 'admin', 'driver' ].includes(b.role)) db.prepare('UPDATE users SET role = ? WHERE id = ?').run(b.role, t.id);
@@ -196,6 +256,7 @@ async function handleApi(req, res, url, user, ip) {
     const ins = db.prepare('INSERT INTO tours(date,driver_id,payload,updated) VALUES(?,?,?,?)');
     for (const t of b.tours) ins.run(b.date, String(t.driverId), JSON.stringify(t), now);
     log('publish', b.date + ' — ' + b.tours.length + ' tournee(s)', user.id, ip);
+    wsBroadcast(['driver'], { type: 'publish', date: b.date });
     return { code: 200, obj: { ok: true, date: b.date, tours: b.tours.length } };
   }
 
@@ -219,10 +280,13 @@ async function handleApi(req, res, url, user, ip) {
   if (p === '/api/stop-status' && m === 'POST') {
     if (!user) return { code: 401, obj: { error: 'Non connecte.' } };
     const b = await readBody(req);
-    if (!b.stopId || !b.date || !['delivered', 'absent', 'failed'].includes(b.status)) return { code: 400, obj: { error: 'stopId, date et statut (delivered|absent|failed) requis' } };
+    if (!b.stopId || !b.date || !['delivered', 'absent', 'failed', 'pending'].includes(b.status)) return { code: 400, obj: { error: 'stopId, date et statut (delivered|absent|failed|pending) requis' } };
+    const at = new Date().toISOString();
     db.prepare('INSERT INTO updates(stop_id,date,user_id,status,pod,at) VALUES(?,?,?,?,?,?) ON CONFLICT(stop_id,date) DO UPDATE SET status=excluded.status, pod=excluded.pod, at=excluded.at')
-      .run(String(b.stopId), String(b.date), user.id, b.status, b.pod ? JSON.stringify(b.pod).slice(0, 4000) : null, new Date().toISOString());
+      .run(String(b.stopId), String(b.date), user.id, b.status, b.pod ? JSON.stringify(b.pod).slice(0, 4000) : null, at);
+    patchTourStopStatus(b.date, b.stopId, b.status, at);
     log('stop_status', b.status + ' ' + b.stopId, user.id, ip);
+    wsBroadcast(['admin'], { type: 'status', date: String(b.date), stopId: String(b.stopId), status: b.status });
     return { code: 200, obj: { ok: true } };
   }
 
@@ -260,11 +324,27 @@ async function handleApi(req, res, url, user, ip) {
     if (!user) return { code: 401, obj: { error: 'Non connecte.' } };
     if (user.role !== 'admin') return { code: 403, obj: { error: 'Reserve admin.' } };
     const b = await readBody(req);
+    const force = b && b.__force === true;
+    if (b && '__force' in b) delete b.__force;
+    const cur = db.prepare('SELECT data, updated FROM ws_snapshots WHERE key = ?').get('admin');
+    if (cur && !force) {
+      let old = null; try { old = JSON.parse(cur.data); } catch {}
+      const sOld = wsContent(old), sNew = wsContent(b);
+      if (sOld >= 6 && sNew < sOld / 2) {
+        log('ws_refuse', 'score ' + sNew + ' < ' + sOld, user.id, ip);
+        return { code: 409, obj: { error: 'Espace de travail appauvri refuse : le serveur en contient davantage.', requireConfirm: true, stored: { score: sOld, stops: ((old && old.stops) || []).length, drivers: ((old && old.drivers) || []).length, updated: cur.updated } } };
+      }
+    }
     const s2 = JSON.stringify(b);
     if (s2.length > 1500000) return { code: 413, obj: { error: 'Espace de travail trop volumineux (max 1.5 Mo).' } };
     const now = new Date().toISOString();
+    if (cur) {
+      db.prepare('INSERT INTO ws_history(data, updated, at) VALUES(?,?,?)').run(cur.data, cur.updated, now);
+      db.prepare('DELETE FROM ws_history WHERE id NOT IN (SELECT id FROM ws_history ORDER BY id DESC LIMIT 10)').run();
+    }
     db.prepare('INSERT INTO ws_snapshots(key, data, updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated = excluded.updated').run('admin', s2, now);
-    log('ws_save', null, user.id, ip);
+    log('ws_save', 'contenu ' + wsContent(b), user.id, ip);
+    wsBroadcast(['admin'], { type: 'ws', updated: now });
     return { code: 200, obj: { ok: true, updated: now } };
   }
 
@@ -277,10 +357,16 @@ async function handleApi(req, res, url, user, ip) {
     if (!Array.isArray(b.stops)) return { code: 400, obj: { error: 'payload attendu: {date, stops:[...]}' } };
     const row = db.prepare('SELECT payload FROM tours WHERE date = ? AND driver_id = ?').get(date, ref);
     let prev = {}; if (row) { try { prev = JSON.parse(row.payload); } catch {} }
+    const prevStops = Array.isArray(prev.stops) ? prev.stops.length : 0;
+    if (prevStops >= 2 && !b.stops.length && !b.force) {
+      log('tour_save_refuse', date + ' — vidage refuse', user.id, ip);
+      return { code: 409, obj: { error: 'Vidage de la tournee refuse : confirmation requise.', requireConfirm: true, prevStops } };
+    }
     const payload = { driverId: prev.driverId ?? ref, driverName: prev.driverName ?? user.name, depot: b.depot || prev.depot || null, stops: b.stops.slice(0, 500), savedAt: new Date().toISOString(), source: row ? (prev.source || 'admin') : 'driver' };
     db.prepare('INSERT INTO tours(date, driver_id, payload, updated) VALUES(?,?,?,?) ON CONFLICT(date, driver_id) DO UPDATE SET payload = excluded.payload, updated = excluded.updated')
       .run(date, ref, JSON.stringify(payload), new Date().toISOString());
     log('tour_save', date + ' — ' + b.stops.length + ' arrets', user.id, ip);
+    wsBroadcast(['admin'], { type: 'tour', date, driverId: ref, stops: payload.stops.length });
     return { code: 200, obj: { ok: true, savedAt: payload.savedAt } };
   }
 
@@ -294,6 +380,8 @@ async function handleApi(req, res, url, user, ip) {
     const date = String(b.date || new Date().toISOString().slice(0, 10));
     db.prepare('INSERT INTO positions(driver_id,date,lat,lng,speed,at) VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id,date) DO UPDATE SET lat=excluded.lat, lng=excluded.lng, speed=excluded.speed, at=excluded.at')
       .run(ref, date, lat, lng, Number(b.speed) || null, new Date().toISOString());
+    const nowMs = Date.now();
+    if (nowMs - (posBroadcastAt.get(ref) || 0) > 3000) { posBroadcastAt.set(ref, nowMs); wsBroadcast(['admin'], { type: 'position', date, driverId: ref }); }
     return { code: 200, obj: { ok: true } };
   }
 
@@ -333,6 +421,40 @@ async function handleApi(req, res, url, user, ip) {
     return { code: 200, obj: rows };
   }
 
+  /* --- Suivi client : code à 4 chiffres (authentifié) + consultation publique --- */
+  if (p === '/api/track-code' && m === 'GET') {
+    if (!user) return { code: 401, obj: { error: 'Non connecte.' } };
+    const stopId = String(url.searchParams.get('stop') || '').trim();
+    if (!stopId) return { code: 400, obj: { error: 'parametre stop requis' } };
+    return { code: 200, obj: { stopId, code: trackCodeFor(stopId) } };
+  }
+  if (p === '/api/track' && m === 'POST') {
+    const b = await readBody(req);
+    const stopId = String(b.stopId || '').trim();
+    const code = String(b.code || '').trim();
+    if (!stopId || !/^\d{4}$/.test(code)) return { code: 400, obj: { error: 'Identifiant et code a 4 chiffres requis.' } };
+    const nowMs = Date.now();
+    const list = (trackTries.get(ip) || []).filter((t) => nowMs - t < 60000);
+    trackTries.set(ip, list);
+    if (list.length >= 12) return { code: 429, obj: { error: 'Trop de tentatives — reessayez dans une minute.' } };
+    if (code !== trackCodeFor(stopId)) { list.push(nowMs); trackTries.set(ip, list); log('track_fail', stopId, null, ip); return { code: 403, obj: { error: 'Code incorrect.' } }; }
+    const rec = findStopRecord(stopId);
+    if (!rec) return { code: 404, obj: { error: 'Livraison introuvable.' } };
+    trackTries.delete(ip);
+    const s = rec.stop || {}; const t = rec.tour || {};
+    const u = db.prepare('SELECT status, at FROM updates WHERE stop_id = ? AND date = ?').get(stopId, String(rec.date));
+    let company = t.company || '';
+    if (!company) { try { const snap = db.prepare('SELECT data FROM ws_snapshots WHERE key = ?').get('admin'); if (snap) company = (JSON.parse(snap.data).settings.company || {}).name || ''; } catch {} }
+    return { code: 200, obj: { ok: true, track: {
+      id: s.id, name: s.name || '', address: s.address || '', city: s.city || '',
+      status: (u && u.status) || s.status || 'pending',
+      eta: s.eta || null, windowStart: s.windowStart || null, windowEnd: s.windowEnd || null,
+      date: rec.date, geo: s.geo && s.geo.lat ? { lat: s.geo.lat, lng: s.geo.lng } : null,
+      driverName: t.driverName || '', depot: t.depot ? { lat: t.depot.lat, lng: t.depot.lng } : null,
+      company, deliveredAt: (u && u.status !== 'pending' && u.at) || s.at || null,
+    } } };
+  }
+
   return { code: 404, obj: { error: 'Route API inconnue.' } };
 }
 
@@ -350,6 +472,51 @@ function serveStatic(req, res, url, corsOrigin) {
     res.writeHead(200, { 'content-type': MIME[path.extname(target)] || 'application/octet-stream', 'cache-control': 'no-cache', ...(corsOrigin ? { 'access-control-allow-origin': corsOrigin } : {}) });
     res.end(buf);
   });
+}
+
+/* ===== Temps réel : WebSocket natif, zéro dépendance ===== */
+const WS_PATH = '/api/ws-live';
+const wsClients = new Set();
+const posBroadcastAt = new Map();
+const trackTries = new Map();
+
+function wsSend(sock, text) {
+  try {
+    const payload = Buffer.from(text);
+    let head;
+    if (payload.length < 126) head = Buffer.from([0x81, payload.length]);
+    else if (payload.length < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(payload.length, 2); }
+    else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(payload.length), 2); }
+    sock.write(Buffer.concat([head, payload]));
+  } catch {}
+}
+/** Diffuse un message JSON aux clients connectés (filtre par rôle). */
+function wsBroadcast(roles, obj) {
+  const text = JSON.stringify(obj);
+  for (const c of wsClients) {
+    if (roles && !roles.includes(c.role)) continue;
+    wsSend(c.sock, text);
+  }
+}
+function wsParseFrames(c) {
+  let buf = c.buf;
+  while (buf.length >= 2) {
+    const op = buf[0] & 0x0f;
+    const masked = (buf[1] & 0x80) === 0x80;
+    let len = buf[1] & 0x7f; let off = 2;
+    if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); off = 4; }
+    else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+    const maskLen = masked ? 4 : 0;
+    if (buf.length < off + maskLen + len) break;
+    let payload = buf.subarray(off + maskLen, off + maskLen + len);
+    if (masked) { const mask = buf.subarray(off, off + 4); payload = Buffer.from(payload); for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4]; }
+    buf = buf.subarray(off + maskLen + len);
+    if (op === 0x8) { wsClients.delete(c); try { c.sock.end(); } catch {} buf = Buffer.alloc(0); break; }
+    else if (op === 0x9) { try { c.sock.write(Buffer.from([0x8a, 0x00])); } catch {} }
+    else if (op === 0xA) { c.alive = true; }
+    else if (op === 0x1 && len < 4096) { try { const m = JSON.parse(payload.toString()); if (m && m.type === 'ping') wsSend(c.sock, '{"type":"pong"}'); } catch {} }
+  }
+  c.buf = buf;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -373,5 +540,32 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: 'Erreur serveur : ' + e.message }));
   }
 });
+server.on('upgrade', (req, socket) => {
+  try {
+    const url = new URL(req.url, 'http://internal');
+    if (url.pathname !== WS_PATH) { socket.destroy(); return; }
+    const key = req.headers['sec-websocket-key'];
+    const payload = readToken(String(url.searchParams.get('token') || ''));
+    const u = payload ? db.prepare('SELECT * FROM users WHERE id = ?').get(payload.uid) : null;
+    if (!key || !u || !u.active) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
+    const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+    socket.setNoDelay(true);
+    const client = { sock: socket, role: u.role, driverRef: u.driver_ref ? String(u.driver_ref) : null, userId: u.id, alive: true, buf: Buffer.alloc(0) };
+    wsClients.add(client);
+    socket.on('data', (chunk) => { client.buf = Buffer.concat([client.buf, chunk]); if (client.buf.length > 65536) { wsClients.delete(client); return socket.destroy(); } wsParseFrames(client); });
+    socket.on('close', () => wsClients.delete(client));
+    socket.on('error', () => { wsClients.delete(client); try { socket.destroy(); } catch {} });
+    wsSend(socket, JSON.stringify({ type: 'hello', role: u.role, t: Date.now() }));
+  } catch { try { socket.destroy(); } catch {} }
+});
+const wsHeartbeat = setInterval(() => {
+  for (const c of wsClients) {
+    if (!c.alive) { wsClients.delete(c); try { c.sock.destroy(); } catch {} }
+    else { c.alive = false; try { c.sock.write(Buffer.from([0x89, 0x00])); } catch {} }
+  }
+}, 30000);
+wsHeartbeat.unref?.();
+
 seedAdmin();
 server.listen(PORT, '0.0.0.0', () => console.log('[roopt-api] à l\'écoute sur :' + PORT + ' — statique:' + STATIC + ' — data:' + DATA));

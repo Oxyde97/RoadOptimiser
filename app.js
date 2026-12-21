@@ -18,6 +18,7 @@ import {
   parseParcelBarcode, parseLabelPayload,
 } from './storage.js';
 import { auth, api, mountLogin, logout, requireGate, showGateAgain, resolveApi } from './auth.js';
+import { liveChannel } from './live.js';
 import { initDriverServerView } from './driver-server.js';
 import { geocode, route as routeRoad, matrix as routeMatrix, navigationLinks, estimateTour } from './routing.js';
 import { optimize, reoptimize, applyManualOrder, recomputeEtas, computeLoads } from './optimize.js';
@@ -41,6 +42,10 @@ const routeCache = new Map();
 let driverViewController = null;
 let depotViewPending = false;
 let installPrompt = null;
+let suppressWsPushUntil = 0;
+let lastWsPushAt = 0;
+let liveRefreshTimer = null;
+let remoteWsTimer = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -49,6 +54,7 @@ const modalRoot = () => document.getElementById('modal-root');
 
 function save() {
   try { localStorage.setItem('roadoptimizur.ws.stamp', new Date().toISOString()); } catch {}
+  if (auth.user && auth.user.role === 'admin') lastEditAt = Date.now();
   scheduleWsPush();
   if (serverScope) scheduleTourPush();
   const ok = saveState(state);
@@ -1238,10 +1244,11 @@ function podRowHTML(field) {
 async function doLogout() {
   if (auth.user && auth.user.role === 'admin' && auth.online) { clearTimeout(wsPushTimer); await pushWorkspace(); }
   logout();
+  liveChannel.stop();
   clearDriverScope();
   updateHeaderChip();
   toast('Déconnecté du serveur.', 'info');
-  showGateAgain(async () => { updateHeaderChip(); if (auth.user && auth.user.role === 'admin') await pullAdminWorkspace(); routeFromUrl(); });
+  showGateAgain(async () => { updateHeaderChip(); if (auth.user && auth.user.role === 'admin') await pullAdminWorkspace(); if (auth.online) liveChannel.start(); routeFromUrl(); });
 }
 
 
@@ -1261,6 +1268,7 @@ async function enterDriverPlanner(user) {
     localStorage.setItem(SCOPE_ACTIVE, ref);
   }
   serverScope = { driverId: ref, dates: {}, pushEnabled: false };
+  liveChannel.start();
   state.drivers = [{ id: ref, name: user.name, color: '#0ea5e9', phone: user.phone || '' }];
   applyRoleChrome();
   startPosWatch();
@@ -1331,20 +1339,82 @@ function wsScore(s) {
   if (!s) return -1;
   const dates = ((s.planning && s.planning.dates) || []).length;
   const depotAddr = (s.settings && s.settings.depot && s.settings.depot.address) ? 3 : 0;
-  return (s.stops || []).length + (s.drivers || []).length + depotAddr + Math.max(0, dates - 1);
+  return (s.stops || []).length * 2 + (s.drivers || []).length * 2 + depotAddr + Math.max(0, dates - 1);
 }
 function scheduleWsPush() {
   if (!auth.online || !auth.user || auth.user.role !== 'admin' || serverScope) return;
+  if (Date.now() < suppressWsPushUntil) { clearTimeout(wsPushTimer); wsPushTimer = setTimeout(pushWorkspace, (suppressWsPushUntil - Date.now()) + 200); return; }
   clearTimeout(wsPushTimer); wsPushTimer = setTimeout(pushWorkspace, 2500);
 }
-async function pushWorkspace() {
+/** Applique l'espace de travail serveur sans redéclencher de push. */
+function applyRemoteWorkspace(remoteResp) {
+  if (!remoteResp || !remoteResp.data) return false;
+  suppressWsPushUntil = Date.now() + 4000;
+  Object.assign(state, remoteResp.data);
+  try { localStorage.setItem('roadoptimizur.ws.stamp', remoteResp.updated || new Date().toISOString()); } catch {}
+  saveState(state);
+  renderAll();
+  return true;
+}
+/** Conflit de push (le serveur est plus riche) : l'utilisateur choisit. */
+let wsConflictResolve = null; let wsConflictOpen = false;
+function askWsConflict(stored) {
+  return new Promise((resolve) => {
+    if (wsConflictOpen) { resolve('server'); return; }
+    wsConflictOpen = true; wsConflictResolve = resolve;
+    const st = stored || {};
+    openModal(`
+      ${modalHeader('Espace de travail différent sur le serveur')}
+      <div class="p-4 space-y-3 text-sm text-slate-600">
+        <p>Le serveur contient <b>${Number(st.stops) || 0} arrêt(s)</b> et <b>${Number(st.drivers) || 0} conducteur(s)</b>, alors que cet appareil en a moins.</p>
+        <p class="text-xs text-slate-500">Pour éviter d’écraser des données, rien n’a été envoyé.</p>
+        <div class="grid gap-2">
+          <button type="button" data-action="ws-take-server" class="min-h-[46px] rounded-xl bg-brand-600 text-white font-bold text-sm"><i class="fa-solid fa-cloud-arrow-down mr-1"></i> Charger la version du serveur (recommandé)</button>
+          <button type="button" data-action="ws-force-local" class="min-h-[46px] rounded-xl bg-white border border-rose-200 text-rose-600 font-bold text-sm"><i class="fa-solid fa-triangle-exclamation mr-1"></i> Écraser avec cet appareil</button>
+        </div>
+      </div>`);
+  });
+}
+function answerWsConflict(choice) {
+  wsConflictOpen = false; closeModal();
+  const fn = wsConflictResolve; wsConflictResolve = null;
+  if (fn) fn(choice);
+}
+async function pushWorkspace(force = false) {
   if (!auth.online || !auth.user || auth.user.role !== 'admin' || serverScope) return false;
   if (wsScore(state) <= 0) return false;
   let okPush = false;
-  try { const r = await api('/ws', { method: 'POST', body: state }); okPush = Boolean(r.ok); } catch {}
+  try {
+    let r = await api('/ws', { method: 'POST', body: force ? { ...state, __force: true } : state });
+    if (r.status === 409 && r.data && r.data.requireConfirm && !force) {
+      const choice = await askWsConflict(r.data.stored);
+      if (choice === 'local') return pushWorkspace(true);
+      const rr = await api('/ws');
+      if (rr.ok && rr.data && rr.data.data) { applyRemoteWorkspace(rr.data); toast('Espace de travail du serveur chargé.', 'ok', 3500); return true; }
+      return false;
+    }
+    okPush = Boolean(r.ok);
+    if (okPush) { lastWsPushAt = Date.now(); if (r.data && r.data.updated) { try { localStorage.setItem('roadoptimizur.ws.stamp', r.data.updated); } catch {} } }
+  } catch {}
   const badge = document.getElementById('save-state');
   if (badge) { badge.textContent = okPush ? 'Enregistré · serveur ✓' : 'Enregistré · serveur ✨ (hors ligne)'; badge.className = okPush ? 'text-[10px] text-emerald-600' : 'text-[10px] text-amber-600'; }
   return okPush;
+}
+/** Pull léger déclenché par le WebSocket (un autre appareil admin a enregistré). */
+function scheduleRemoteWsPull(delay = 700) {
+  if (remoteWsTimer) return;
+  remoteWsTimer = setTimeout(async () => { remoteWsTimer = null; await pullAdminRemote(); }, delay);
+}
+async function pullAdminRemote() {
+  if (!auth.online || !auth.user || auth.user.role !== 'admin' || serverScope) return;
+  if (Date.now() - lastEditAt < 4000 || Date.now() < suppressWsPushUntil) return;
+  try {
+    const stamp = localStorage.getItem('roadoptimizur.ws.stamp') || '';
+    const r = await api('/ws');
+    if (!r.ok || !r.data || !r.data.data) return;
+    if (!r.data.updated || r.data.updated <= stamp) return;
+    if (applyRemoteWorkspace(r.data)) { wsBootDone = true; toast('Espace de travail actualisé depuis un autre appareil.', 'info', 3000); }
+  } catch {}
 }
 async function pullAdminWorkspace() {
   if (!auth.online || !auth.user || auth.user.role !== 'admin') { wsBootDone = true; return; }
@@ -1359,13 +1429,43 @@ async function pullAdminWorkspace() {
     if (sRem <= 0) { await pushWorkspace(); wsBootDone = true; return; }
     if (!localStamp) {
       if (sLoc >= sRem) { await pushWorkspace(); toast('Espace de travail de cet appareil envoye au serveur.', 'ok', 3000); }
-      else { Object.assign(state, remote); save(); renderAll(); toast('Espace de travail charge depuis le serveur.', 'ok', 2500); }
+      else { applyRemoteWorkspace(r.data); toast('Espace de travail charge depuis le serveur.', 'ok', 2500); }
     } else if (remoteStamp >= localStamp) {
-      if (sLoc > sRem) { await pushWorkspace(); } else { Object.assign(state, remote); save(); renderAll(); }
+      if (sLoc > sRem) { await pushWorkspace(); } else { applyRemoteWorkspace(r.data); }
     } else { await pushWorkspace(); }
     wsBootDone = true;
   } catch { wsBootDone = true; toast('Serveur injoignable — donnees locales affichees.', 'warn', 5000); }
 }
+
+/* ===== Temps réel : messages poussés par le serveur (WebSocket) ===== */
+function scheduleLiveRefresh() {
+  if (liveRefreshTimer) return;
+  liveRefreshTimer = setTimeout(() => { liveRefreshTimer = null; if (activeTab === 'live') refreshLiveCards(); }, 800);
+}
+function updateLiveDot(connected) {
+  const el = document.getElementById('live-dot');
+  if (!el) return;
+  el.className = `inline-block w-2 h-2 rounded-full align-middle ${connected ? 'bg-emerald-500' : 'bg-slate-400'}`;
+  el.title = connected ? 'Temps réel connecté' : 'Temps réel déconnecté (sondage de secours)';
+}
+function onLiveMessage(m) {
+  if (!auth.user) return;
+  if (m.type === '_status') {
+    updateLiveDot(m.connected);
+    if (m.connected && auth.user.role === 'admin' && !serverScope && activeTab === 'live') scheduleLiveRefresh();
+    if (m.connected && auth.user.role === 'driver' && serverScope) driverPullWeek({ silent: true });
+    return;
+  }
+  if (auth.user.role === 'driver' && serverScope) {
+    if (m.type === 'publish' || m.type === 'tour') driverPullWeek({ silent: true });
+    return;
+  }
+  if (auth.user.role === 'admin' && !serverScope) {
+    if (m.type === 'ws') { if (Date.now() - lastWsPushAt > 3000) scheduleRemoteWsPull(); return; }
+    if (m.type === 'tour' || m.type === 'status' || m.type === 'position') scheduleLiveRefresh();
+  }
+}
+liveChannel.on(onLiveMessage);
 
 function scheduleTourPush() {
   if (!serverScope || !serverScope.pushEnabled || !auth.online || (auth.user && auth.user.role !== 'driver')) return;
@@ -1379,10 +1479,33 @@ async function pushTour() {
   const stops = state.stops.filter((s) => s.date === date && String(s.driverId) === serverScope.driverId)
     .sort((a, b) => (a.seq || 0) - (b.seq || 0));
   if (!stops.length && !serverScope.dates[date]) return;
-  const r = await api('/tour-save', { method: 'POST', body: { date, stops, depot: state.settings.depot } });
+  let r = await api('/tour-save', { method: 'POST', body: { date, stops, depot: state.settings.depot } });
+  if (r.status === 409 && r.data && r.data.requireConfirm) {
+    const ok = await askEmptyTourConfirmation(date, r.data.prevStops);
+    if (!ok) return;
+    r = await api('/tour-save', { method: 'POST', body: { date, stops, depot: state.settings.depot, force: true } });
+  }
   if (r.ok && r.data && r.data.savedAt) serverScope.dates[date] = { savedAt: r.data.savedAt, count: stops.length };
   if (!r.ok && r.data?.error) toast(r.data.error, 'warn', 5000);
 }
+/** Confirmation explicite avant de vider entièrement une tournée existante. */
+function askEmptyTourConfirmation(date, prevStops) {
+  return new Promise((resolve) => {
+    openModal(`
+      ${modalHeader('Vider la tournée ?')}
+      <div class="p-4 space-y-3 text-sm text-slate-600">
+        <p>La tournée du <b>${formatDateFR(date)}</b> contient encore <b>${Number(prevStops) || 0} arrêt(s)</b> sur le serveur.</p>
+        <p class="text-xs text-slate-500">Si tu confirmes, elle sera remplacée par une tournée vide.</p>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" data-action="tour-empty-cancel" class="min-h-[46px] rounded-xl bg-white border border-slate-200 font-bold text-sm">Annuler</button>
+          <button type="button" data-action="tour-empty-confirm" class="min-h-[46px] rounded-xl bg-rose-600 text-white font-bold text-sm">Vider et envoyer</button>
+        </div>
+      </div>`);
+    wsEmptyTourResolve = resolve;
+  });
+}
+let wsEmptyTourResolve = null;
+function answerEmptyTour(ok) { const fn = wsEmptyTourResolve; wsEmptyTourResolve = null; closeModal(); if (fn) fn(ok); }
 function startPosWatch() {
   if (posWatchId != null || !('geolocation' in navigator) || !auth.online || (auth.user && auth.user.role !== 'driver')) return;
   posWatchId = navigator.geolocation.watchPosition((pos) => {
@@ -1407,9 +1530,28 @@ function applyRoleChrome() {
   if (quick) quick.classList.toggle('hidden', !isDriver);
 }
 async function renderLive(el) {
-  el.innerHTML = `<div class="p-4"><div class="flex items-center justify-between mb-3 gap-2 flex-wrap"><h2 class="font-bold text-lg">📡 Suivi temps réel — ${formatDateFR(currentDate())}</h2><button type="button" data-action="live-refresh" class="h-10 px-3 rounded-xl bg-slate-100 text-sm font-medium"><i class="fa-solid fa-rotate mr-1"></i> Rafraîchir</button></div><div id="live-cards" class="grid sm:grid-cols-2 gap-3"><div class="text-sm text-slate-500">Chargement…</div></div></div>`;
+  el.innerHTML = `<div class="p-4"><div class="flex items-center justify-between mb-3 gap-2 flex-wrap"><h2 class="font-bold text-lg">📡 Suivi temps réel — ${formatDateFR(currentDate())}</h2><div class="flex gap-1.5"><button type="button" data-action="live-refresh" class="h-10 px-3 rounded-xl bg-slate-100 text-sm font-medium"><i class="fa-solid fa-rotate mr-1"></i> Rafraîchir</button><button type="button" data-action="live-export-csv" class="h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm font-medium"><i class="fa-solid fa-file-csv mr-1 text-emerald-600"></i> Export CSV</button></div></div><div id="live-cards" class="grid sm:grid-cols-2 gap-3"><div class="text-sm text-slate-500">Chargement…</div></div></div>`;
   await refreshLiveCards();
   clearInterval(liveTimer); liveTimer = setInterval(refreshLiveCards, 15000);
+}
+/** Export CSV du Suivi (une ligne par conducteur, positions incluses). */
+async function exportLiveCSV() {
+  const date = currentDate();
+  const r = await api('/live?date=' + encodeURIComponent(date));
+  if (!r.ok) { toast('Export impossible — serveur injoignable.', 'error'); return; }
+  const list = (r.data && r.data.drivers) || [];
+  if (!list.length) { toast('Aucune tournée publiée pour cette date.', 'warn'); return; }
+  const head = ['date', 'conducteur', 'arrets', 'livres', 'restants', 'arret_en_cours', 'derniere_maj', 'lat', 'lng', 'vitesse_kmh', 'position_maj'];
+  const lines = [head.join(';')];
+  for (const d of list) {
+    const p = d.position || null;
+    lines.push([date, d.driverName || '', d.total, d.done, Math.max(0, d.total - d.done), d.currentStop || '', d.lastUpdate || '',
+      p ? Number(p.lat).toFixed(5) : '', p ? Number(p.lng).toFixed(5) : '',
+      p && p.speed ? Math.round(p.speed * 3.6) : '', p ? (p.at || '') : '']
+      .map((v) => String(v).replace(/;/g, ',')).join(';'));
+  }
+  download(`suivi-${date}.csv`, '\uFEFF' + lines.join('\n'), 'text/csv');
+  toast('Suivi exporté en CSV.', 'success');
 }
 async function refreshLiveCards() {
   const box = document.getElementById('live-cards'); if (!box) return;
@@ -1467,7 +1609,7 @@ function renderAccounts() {
   panel().innerHTML = `<div class="p-3 md:p-4 space-y-3">
     <div class="flex items-start justify-between gap-2">
       <div><h1 class="text-lg font-extrabold text-slate-900">Back-office</h1>
-      <p class="text-xs text-slate-500">Comptes utilisateurs — chargement…</p></div>
+      <p class="text-xs text-slate-500" data-acc-sub>Comptes utilisateurs — chargement…</p></div>
       <div class="flex gap-1.5">
         <button type="button" data-action="acc-selfpw" class="h-10 px-3 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-bold"><i class="fa-solid fa-key mr-1"></i>Mon mot de passe</button>
         <button type="button" data-action="acc-logout" class="h-10 px-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 text-xs font-bold"><i class="fa-solid fa-right-from-bracket mr-1"></i>Déconnexion</button>
@@ -1514,7 +1656,10 @@ async function loadUsers() {
   const box = panel()?.querySelector('[data-bo-users]');
   if (!box) return;
   if (!r.ok) { box.innerHTML = `<p class="text-sm text-rose-600">${escapeHtml(r.data?.error || 'API indisponible — ouvrez l’app via l’URL officielle.')}</p>`; return; }
+  const sub = panel()?.querySelector('[data-acc-sub]');
+  if (sub) sub.textContent = `${r.data.length} compte(s) · accès, rôles et liaisons conducteur`;
   const driversById = Object.fromEntries(state.drivers.map((d) => [d.id, d.name]));
+  const selfId = auth.user && auth.user.id;
   box.innerHTML = r.data.map((u) => `
     <div class="bg-white rounded-xl border ${u.active ? 'border-slate-200' : 'border-rose-200 bg-rose-50'} p-3 flex flex-wrap items-center gap-2">
       <div class="flex-1 min-w-[180px]">
@@ -1525,8 +1670,8 @@ async function loadUsers() {
       </div>
       <div class="flex gap-1.5">
         <button type="button" data-action="acc-reset" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Définir un nouveau mot de passe"><i class="fa-solid fa-key"></i></button>
-        <button type="button" data-action="acc-toggle" data-id="${u.id}" data-active="${u.active ? '1' : '0'}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold ${u.active ? 'text-rose-600' : 'text-emerald-600'}" title="${u.active ? 'Désactiver' : 'Réactiver'}"><i class="fa-solid ${u.active ? 'fa-ban' : 'fa-circle-check'}"></i></button>
-        <button type="button" data-action="acc-del" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Supprimer"><i class="fa-solid fa-trash"></i></button>
+        ${u.id === selfId ? '' : `<button type="button" data-action="acc-toggle" data-id="${u.id}" data-active="${u.active ? '1' : '0'}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold ${u.active ? 'text-rose-600' : 'text-emerald-600'}" title="${u.active ? 'Désactiver' : 'Réactiver'}"><i class="fa-solid ${u.active ? 'fa-ban' : 'fa-circle-check'}"></i></button>
+        <button type="button" data-action="acc-del" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Supprimer"><i class="fa-solid fa-trash"></i></button>`}
       </div>
     </div>`).join('');
 }
@@ -1570,6 +1715,7 @@ async function publishDay() {
   if (!tours.length) { toast('Aucune tournée à publier pour cette date.', 'warn'); return; }
   const r = await api('/publish', { method: 'POST', body: { date, tours } });
   toast(r.ok ? `Journée ${formatDateFR(date)} publiée (${tours.length} tournée(s)) — visible par les conducteurs.` : (r.data?.error || 'Publication impossible.'), r.ok ? 'success' : 'error', 6000);
+  if (r.ok && date < todayISO()) toast(`Journée passée (${formatDateFR(date)}) : les chauffeurs ne reçoivent que les tournées de moins de 14 jours.`, 'warn', 7000);
 }
 
 async function fetchRetours() {
@@ -1850,24 +1996,71 @@ function showOnly(viewId) {
 function renderTrackView(stopId) {
   showOnly('view-track');
   const root = document.getElementById('view-track');
-  const stop = getStop(state, stopId);
-  if (!stop) {
-    root.innerHTML = `<div class="min-h-dvh flex items-center justify-center p-6 bg-slate-100"><div class="bg-white rounded-2xl p-6 text-center shadow"><i class="fa-solid fa-box-open text-3xl text-slate-300"></i><h1 class="font-bold mt-2">Livraison introuvable</h1><p class="text-sm text-slate-500">Ce lien de suivi n’est plus valide.</p></div></div>`;
-    return;
-  }
-  const driver = driverOf(stop);
-  const meta = { pending: ['En préparation', 'text-amber-600', 'fa-clock'], delivered: ['Livrée', 'text-emerald-600', 'fa-circle-check'], absent: ['Client absent', 'text-amber-700', 'fa-user-slash'], failed: ['Échec de livraison', 'text-red-600', 'fa-circle-xmark'] }[stop.status] || ['En préparation', 'text-amber-600', 'fa-clock'];
-  const eta = stop.eta ? new Date(stop.eta).toLocaleString('fr-FR', { weekday: 'long', hour: '2-digit', minute: '2-digit' }) : 'à confirmer';
+  const params = new URLSearchParams(location.search);
+  let code = String(params.get('code') || '').replace(/\D/g, '').slice(0, 4);
+  let timer = null;
+  const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+  const shell = (inner) => `<div class="min-h-dvh bg-slate-100 flex flex-col">${inner}</div>`;
 
-  root.innerHTML = `
-    <div class="min-h-dvh bg-slate-100 flex flex-col">
+  const showForm = (msg = '') => {
+    stopTimer();
+    root.innerHTML = shell(`
       <header class="bg-slate-900 text-white px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-4">
         <div class="flex items-center gap-2">
           <span class="w-9 h-9 rounded-xl bg-brand-500 flex items-center justify-center"><i class="fa-solid fa-truck-fast"></i></span>
-          <div><p class="text-[10px] uppercase tracking-widest text-brand-300 font-bold">Suivi de livraison</p><p class="text-sm font-bold">${escapeHtml(state.settings.company.name || 'RoadOptimiser')}</p></div>
+          <div><p class="text-[10px] uppercase tracking-widest text-brand-300 font-bold">Suivi de livraison</p><p class="text-sm font-bold">Code de suivi</p></div>
         </div>
-        <h1 class="text-xl font-extrabold mt-3">${escapeHtml(stop.name)}</h1>
-        <p class="text-xs text-slate-300 mt-0.5">${escapeHtml(stop.address)}</p>
+      </header>
+      <main class="flex-1 p-4 flex items-start justify-center">
+        <form data-track-form class="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 w-full max-w-sm space-y-3">
+          <p class="text-sm text-slate-600">Saisissez le code à 4 chiffres communiqué par votre livreur.</p>
+          <input name="code" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="one-time-code" required value="${escapeHtml(code)}" class="w-full text-center text-3xl font-black tracking-[0.4em] px-3 py-3 border border-slate-300 rounded-xl">
+          <p class="text-sm text-rose-600 font-bold ${msg ? '' : 'hidden'}" data-track-err>${escapeHtml(msg)}</p>
+          <button type="submit" class="w-full min-h-[48px] rounded-xl bg-brand-600 text-white font-bold">Voir ma livraison</button>
+        </form>
+      </main>`);
+    const form = root.querySelector('[data-track-form]');
+    form?.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const v = String(form.querySelector('[name="code"]').value || '').replace(/\D/g, '').slice(0, 4);
+      if (v.length !== 4) { const e = form.querySelector('[data-track-err]'); if (e) { e.textContent = 'Le code comporte 4 chiffres.'; e.classList.remove('hidden'); } return; }
+      code = v;
+      load();
+    });
+  };
+
+  const message = (title, sub) => {
+    stopTimer();
+    root.innerHTML = shell(`<div class="flex-1 flex items-center justify-center p-6"><div class="bg-white rounded-2xl p-6 text-center shadow"><i class="fa-solid fa-box-open text-3xl text-slate-300"></i><h1 class="font-bold mt-2">${escapeHtml(title)}</h1><p class="text-sm text-slate-500 mt-1">${escapeHtml(sub || '')}</p></div></div>`);
+  };
+
+  const load = async () => {
+    stopTimer();
+    await resolveApi();
+    const r = await api('/track', { method: 'POST', body: { stopId, code }, authRequired: false });
+    if (!r.ok) {
+      if (r.status === 403) { code = ''; showForm((r.data && r.data.error) || 'Code incorrect.'); return; }
+      if (r.status === 404) { message('Livraison introuvable', 'Vérifiez le lien avec votre livreur.'); return; }
+      if (r.status === 429) { message('Trop de tentatives', 'Réessayez dans une minute.'); return; }
+      message('Serveur injoignable', 'Réessayez dans quelques instants.');
+      timer = setInterval(load, 15000);
+      return;
+    }
+    render(r.data.track);
+  };
+
+  const render = (t) => {
+    const meta = { pending: ['En préparation', 'text-amber-600', 'fa-clock'], delivered: ['Livrée', 'text-emerald-600', 'fa-circle-check'], absent: ['Client absent', 'text-amber-700', 'fa-user-slash'], failed: ['Échec de livraison', 'text-red-600', 'fa-circle-xmark'] }[t.status] || ['En préparation', 'text-amber-600', 'fa-clock'];
+    const eta = t.eta ? new Date(t.eta).toLocaleString('fr-FR', { weekday: 'long', hour: '2-digit', minute: '2-digit' }) : 'à confirmer';
+    const delivered = t.deliveredAt ? new Date(t.deliveredAt).toLocaleString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : '';
+    root.innerHTML = shell(`
+      <header class="bg-slate-900 text-white px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-4">
+        <div class="flex items-center gap-2">
+          <span class="w-9 h-9 rounded-xl bg-brand-500 flex items-center justify-center"><i class="fa-solid fa-truck-fast"></i></span>
+          <div><p class="text-[10px] uppercase tracking-widest text-brand-300 font-bold">Suivi de livraison</p><p class="text-sm font-bold">${escapeHtml(t.company || 'RoadOptimiser')}</p></div>
+        </div>
+        <h1 class="text-xl font-extrabold mt-3">${escapeHtml(t.name || 'Votre livraison')}</h1>
+        <p class="text-xs text-slate-300 mt-0.5">${escapeHtml(t.address || '')}${t.city ? ', ' + escapeHtml(t.city) : ''}</p>
       </header>
 
       <main class="flex-1 p-3 space-y-3">
@@ -1877,10 +2070,10 @@ function renderTrackView(stopId) {
             <span class="text-sm font-extrabold ${meta[1]}"><i class="fa-solid ${meta[2]} mr-1"></i>${meta[0]}</span>
           </div>
           <div class="mt-3 grid grid-cols-2 gap-3">
-            <div class="bg-slate-50 rounded-xl p-3"><p class="text-[10px] text-slate-400 uppercase font-bold">ETA</p><p class="text-sm font-extrabold text-slate-900 mt-0.5">${eta}</p></div>
-            <div class="bg-slate-50 rounded-xl p-3"><p class="text-[10px] text-slate-400 uppercase font-bold">Créneau</p><p class="text-sm font-extrabold text-slate-900 mt-0.5">${stop.windowStart ? `${stop.windowStart}–${stop.windowEnd || ''}` : '—'}</p></div>
+            <div class="bg-slate-50 rounded-xl p-3"><p class="text-[10px] text-slate-400 uppercase font-bold">${t.status === 'delivered' ? 'Livrée à' : 'ETA'}</p><p class="text-sm font-extrabold text-slate-900 mt-0.5">${t.status === 'delivered' && delivered ? delivered : eta}</p></div>
+            <div class="bg-slate-50 rounded-xl p-3"><p class="text-[10px] text-slate-400 uppercase font-bold">Créneau</p><p class="text-sm font-extrabold text-slate-900 mt-0.5">${t.windowStart ? `${escapeHtml(t.windowStart)}–${escapeHtml(t.windowEnd || '')}` : '—'}</p></div>
           </div>
-          ${driver ? `<p class="text-xs text-slate-500 mt-3"><i class="fa-solid fa-user mr-1"></i>Livreur : <b>${escapeHtml(driver.name)}</b>${driver.phone ? ` · <a href="tel:${escapeHtml(driver.phone)}" class="text-brand-600 underline">${escapeHtml(driver.phone)}</a>` : ''}</p>` : ''}
+          ${t.driverName ? `<p class="text-xs text-slate-500 mt-3"><i class="fa-solid fa-user mr-1"></i>Livreur : <b>${escapeHtml(t.driverName)}</b></p>` : ''}
         </div>
 
         <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
@@ -1888,30 +2081,37 @@ function renderTrackView(stopId) {
         </div>
 
         <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 text-xs text-slate-600 space-y-1">
-          <p><i class="fa-solid fa-location-dot text-brand-500 mr-1"></i>${escapeHtml(stop.address)}</p>
-          ${stop.notes ? `<p class="bg-amber-50 border border-amber-200 rounded-lg p-2 text-amber-900 mt-1"><i class="fa-solid fa-note-sticky mr-1"></i>${escapeHtml(stop.notes)}</p>` : ''}
-          <p class="text-[10px] text-slate-400 pt-1">Le suivi se met à jour à chaque actualisation. Le suivi temps réel multi-appareils est prévu en phase 2.</p>
+          <p><i class="fa-solid fa-location-dot text-brand-500 mr-1"></i>${escapeHtml(t.address || '')}${t.city ? ', ' + escapeHtml(t.city) : ''}</p>
+          <p class="text-[10px] text-slate-400 pt-1">Actualisation automatique toutes les 30 s. Dernière mise à jour : ${new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</p>
         </div>
 
-        <a href="?feedback=${encodeURIComponent(stop.id)}" class="block text-center min-h-[48px] bg-brand-600 text-white font-bold rounded-xl text-sm leading-[48px]">
-          <i class="fa-solid fa-star mr-1"></i> Donner mon avis
-        </a>
+        <button type="button" data-track-refresh class="w-full min-h-[48px] bg-white border border-slate-300 text-slate-700 font-bold rounded-xl text-sm">
+          <i class="fa-solid fa-rotate mr-1"></i> Actualiser maintenant
+        </button>
       </main>
-      <footer class="p-3 text-center text-[10px] text-slate-400 safe-bottom">RoadOptimiser · ${formatDateFR(stop.date)}</footer>
-    </div>`;
+      <footer class="p-3 text-center text-[10px] text-slate-400 safe-bottom">RoadOptimiser · ${escapeHtml(formatDateFR(t.date))}</footer>`);
 
-  if (typeof window.L !== 'undefined') {
-    const depot = state.settings.depot;
-    const m = window.L.map('track-map', { zoomControl: false, attributionControl: false });
-    window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(m);
-    const pts = [[depot.lat, depot.lng], [stop.geo.lat, stop.geo.lng]].filter((p) => p[0]);
-    window.L.marker([stop.geo.lat, stop.geo.lng], { icon: pinIcon('#0284c7', '•') }).addTo(m).bindPopup(escapeHtml(stop.name));
-    window.L.marker([depot.lat, depot.lng], { icon: pinIcon('#f59e0b', 'D') }).addTo(m);
-    if (pts.length === 2) m.fitBounds(window.L.latLngBounds(pts).pad(0.25), { maxZoom: 15 });
-    routeRoad([depot, stop.geo], { profile: 'auto', avgSpeedKmh: state.settings.hours.avgSpeedKmh }).then((data) => {
-      if (data.geometry?.length) window.L.polyline(data.geometry, { color: '#0284c7', weight: 4, opacity: 0.7 }).addTo(m);
-    }).catch(() => {});
-  }
+    root.querySelector('[data-track-refresh]')?.addEventListener('click', () => load());
+    if (typeof window.L !== 'undefined' && t.geo) {
+      try {
+        const depot = t.depot && t.depot.lat ? t.depot : null;
+        const m = window.L.map('track-map', { zoomControl: false, attributionControl: false });
+        window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(m);
+        window.L.marker([t.geo.lat, t.geo.lng], { icon: pinIcon('#0284c7', '•') }).addTo(m).bindPopup(escapeHtml(t.name || ''));
+        const pts = [[t.geo.lat, t.geo.lng]];
+        if (depot) { window.L.marker([depot.lat, depot.lng], { icon: pinIcon('#f59e0b', 'D') }).addTo(m); pts.push([depot.lat, depot.lng]); }
+        if (pts.length === 2) m.fitBounds(window.L.latLngBounds(pts).pad(0.25), { maxZoom: 15 }); else m.setView(pts[0], 13);
+        if (depot) {
+          routeRoad([{ lat: depot.lat, lng: depot.lng }, { lat: t.geo.lat, lng: t.geo.lng }], { profile: 'auto', avgSpeedKmh: 45 }).then((data) => {
+            if (data.geometry?.length) window.L.polyline(data.geometry, { color: '#0284c7', weight: 4, opacity: 0.7 }).addTo(m);
+          }).catch(() => {});
+        }
+      } catch {}
+    }
+    timer = setInterval(load, 30000);
+  };
+
+  if (!code) showForm(); else load();
 }
 
 function renderFeedbackView(stopId) {
@@ -1986,19 +2186,25 @@ async function copyText(text, okMessage = 'Lien copié.') {
   }
 }
 
-function shareStop(stop) {
-  const links = trackingLinks(stop);
+async function shareStop(stop) {
+  let code = '';
+  try { const r = await api('/track-code?stop=' + encodeURIComponent(stop.id)); if (r.ok && r.data) code = r.data.code || ''; } catch {}
+  const links = trackingLinks(stop, code);
   openModal(`
     ${modalHeader('Suivi client', stop.name)}
     <div class="p-4 space-y-3">
-      <p class="text-xs text-slate-500">Envoyez un lien de suivi (ETA + statut) par SMS ou e-mail. Aucun serveur requis.</p>
+      <p class="text-xs text-slate-500">Le client ouvre le lien et saisit le <b>code à 4 chiffres</b> (ou l’ouvre directement avec le code déjà inclus).</p>
+      <div class="flex items-center gap-3 bg-amber-50 border border-amber-200 rounded-xl p-3">
+        <span class="text-[10px] uppercase font-bold text-amber-700">Code de suivi</span>
+        <span class="text-2xl font-black tracking-[0.3em] text-amber-900" data-track-code>${escapeHtml(code || '????')}</span>
+      </div>
       <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 text-[11px] text-slate-700 break-all" data-share-url>${escapeHtml(links.url)}</div>
       <div class="grid grid-cols-2 gap-2">
         <a href="${links.sms}" class="min-h-[44px] bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2"><i class="fa-solid fa-comment-sms"></i> SMS pré-rempli</a>
         <a href="${links.mailto}" class="min-h-[44px] bg-brand-50 border border-brand-200 text-brand-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2"><i class="fa-solid fa-envelope"></i> E-mail</a>
       </div>
-      <button type="button" data-action="copy-link" data-copy="${escapeHtml(links.url)}" class="w-full min-h-[44px] bg-slate-900 text-white rounded-xl text-xs font-bold"><i class="fa-solid fa-copy mr-1"></i>Copier le lien</button>
-      <p class="text-[10px] text-slate-400">Le client ouvre <code>?track=id</code>. Le formulaire d’avis est accessible via <code>?feedback=id</code>.</p>
+      <button type="button" data-action="copy-link" data-copy="${escapeHtml(links.message)}" class="w-full min-h-[44px] bg-slate-900 text-white rounded-xl text-xs font-bold"><i class="fa-solid fa-copy mr-1"></i>Copier le message + lien</button>
+      <p class="text-[10px] text-slate-400">Sans le code, aucune donnée n’est accessible. Le code est recalculé par le serveur pour chaque arrêt.</p>
     </div>`);
 }
 
@@ -2024,6 +2230,7 @@ async function handlePanelClick(ev) {
     case 'ws-repull': driverPullWeek().then(renderAll); break;
     case 'acc-logout': doLogout(); break;
     case 'live-refresh': refreshLiveCards(); break;
+    case 'live-export-csv': exportLiveCSV(); break;
     case 'live-locate': {
       const la = Number(ev.target.dataset.lat); const ln = Number(ev.target.dataset.lng);
       switchTab('routes');
@@ -2226,6 +2433,10 @@ function handleModalClick(ev) {
   if (!btn) return;
   const action = btn.dataset.action;
   if (action === 'copy-link') { copyText(btn.dataset.copy || ''); return; }
+  if (action === 'ws-take-server') { answerWsConflict('server'); return; }
+  if (action === 'ws-force-local') { answerWsConflict('local'); return; }
+  if (action === 'tour-empty-confirm') { answerEmptyTour(true); return; }
+  if (action === 'tour-empty-cancel') { answerEmptyTour(false); return; }
   if (action === 'geocode-stop' || action === 'geocode-depot') {
     const form = btn.closest('form');
     if (!form) return;
@@ -2302,6 +2513,8 @@ function bindHeader() {
     const btn = ev.target.closest('[data-tab]');
     if (btn) switchTab(btn.dataset.tab);
   });
+  // Le bouton « Route » est dans l'en-tête (hors #panel) : liaison directe obligatoire.
+  document.getElementById('quick-route-btn')?.addEventListener('click', () => { location.href = './?mode=conducteur'; });
   document.getElementById('active-date')?.addEventListener('change', (ev) => setDate(ev.target.value));
   document.getElementById('active-date-mobile')?.addEventListener('change', (ev) => setDate(ev.target.value));
 
@@ -2401,17 +2614,22 @@ async function init() {
   const gate = await requireGate({ publicBypass: isPublicLink });
   ensureScopeConsistency();
   updateHeaderChip();
+  window.roadoptimizur = { get state() { return state; }, save, live: liveChannel };
   if (!isPublicLink && gate.user && gate.user.role === 'admin') {
     await pullAdminWorkspace();
+    liveChannel.start();
+    // Date de travail périmée sans arrêt : on repart d'aujourd'hui (évite de publier sur une date invisible des chauffeurs).
+    const cur = state.planning && state.planning.activeDate;
+    if (cur && cur < todayISO() && !state.stops.some((s) => s.date === cur)) { ensureDate(state, todayISO()); state.planning.activeDate = todayISO(); save(); }
     routeFromUrl();
     switchTab('accounts');
     return;
   }
+  liveChannel.start();
   routeFromUrl();
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('[app] Service Worker', err));
   }
-  window.roadoptimizur = { get state() { return state; }, save };
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
