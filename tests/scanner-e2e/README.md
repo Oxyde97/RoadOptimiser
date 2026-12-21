@@ -1,4 +1,4 @@
-# Tests scan etiquettes (v5.9)
+# Tests scan etiquettes (v5.9 → v5.11)
 
 ## harness-v59.mjs - unit (node pur)
 node harness-v59.mjs   # attend /tmp/roopt-test/scan_payloads.json (payloads GEPIR reels)
@@ -20,3 +20,22 @@ C'est LE test bout-en-bout: crop 1:1 -> cubique Keys -> zxing-wasm -> seuil gaus
 -> GEPIR -> parseLabelPayload. Ne jamais regresser un maillon: le resize canvas (meme
 quality high) floute trop, zxing ne verrouille PAS l'Aztec; l'approx box-blur du seuil
 adaptatif echoue sur JPEG bruites.
+
+## harness-v511.mjs - unit scanner universel (node pur, synthetique)
+node harness-v511.mjs
+Couvre: normalizeScanText (AIM ]C1/]d2, symboles U+241D..), classifyScanCode
+(label GEPIR / gs1 / tracking / other), looksLikeGs1, parseGs1 (brut, parentheses
+HRI, compact, SSCC 18, CP invalide), wasmReadAll (formats:[] = tous, tryInvert,
+normalisation des textes).
+
+## e2e navigateur avec VRAIE camera simulee (v5.11)
+Prerequis: bwip-js (test seulement) pour generer les codes, ffmpeg non requis.
+1. Generer les PNG (QR, DataMatrix, Aztec, Code128, PDF417) via bwip-js.
+2. Fabriquer une video Y4M (640x480, code a ~45% / 22% / 12% de la largeur) :
+   convertir RGB -> YUV420, entete "YUV4MPEG2 W640 H480 F15:1 Ip A1:1 C420jpeg".
+3. Chromium avec --use-fake-device-for-media-stream --use-fake-ui-for-media-stream
+   --use-file-for-fake-video-capture=<fichier.y4m> + permissions=['camera'].
+4. Page de test: import { openScanner } from './pod.js'; openScanner({}, {onScan}).
+Resultat mesure v5.11: QR/DataMatrix/Aztec/Code128/PDF417 decodes en live, y compris
+Aztec 76x76 px dans une frame 640x480. preferLabel=true: un QR non-etiquette affiche
+le bouton « Utiliser ce code » (pas de rejet).

@@ -412,11 +412,33 @@ export function openPOD(stop, state, opts = {}) {
   return { close };
 }
 
-/** Classification d'un code scanné : 'label' (GEPIR étiquette), 'tracking'
- *  (n° de suivi brut), 'other'. Exportée pour les tests (harness-v59). */
+/** Normalise le texte brut d'un décodeur : symboles de contrôle visibles
+ *  (U+241D..U+2420), préfixe AIM (]C1, ]Q3, ]d2, ]E0…), octets nuls. */
+export function normalizeScanText(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/\u241d/g, '\x1d').replace(/\u241e/g, '\x1e').replace(/\u241f/g, '\x1f').replace(/\u2420/g, ' ')
+    .replace(/^\]([A-Za-z][0-9])/, '')
+    .replace(/\u0000/g, '')
+    .trim();
+}
+
+/** GS1 (DataMatrix/Code128 GS1/QR GS1) : AIs 00 (SSCC), 01 (GTIN), 420 (CP),
+ *  sous forme brute ou lisible « (01)…(420)64000 ». Exporté pour les tests. */
+export function looksLikeGs1(text) {
+  const t = normalizeScanText(text);
+  if (!t) return false;
+  if (/\(0[01]\)\d{13,14}/.test(t)) return true;
+  const flat = t.replace(/[\x1d\x1e\x1f]/g, '');
+  return /(^|[^0-9])(00\d{18}|01\d{14}|02\d{14})/.test(flat) && /(420\d{3,5}|\(420\)\d{3,5})/.test(t);
+}
+
+/** Classification d'un code scanné : 'label' (GEPIR étiquette), 'gs1'
+ *  (GS1 DataMatrix/128 avec AIs), 'tracking' (n° de suivi brut), 'other'.
+ *  Exportée pour les tests (harness-v59). */
 export function classifyScanCode(value) {
-  const v = String(value || '');
-  if (v.includes('[)>') && (/[\x1d\x1e\u241d\u241e]/.test(v) || /(GEOP|S010|G03)/.test(v))) return 'label';
+  const v = normalizeScanText(value);
+  if (v.includes('[)>') && (/[\x1d\x1e\x1f]/.test(v) || /(GEOP|S010|G03)/.test(v))) return 'label';
+  if (looksLikeGs1(v)) return 'gs1';
   if (/^[0-9A-Z]{8,}$/.test(v.replace(/[\s.\-\/%]/g, ''))) return 'tracking';
   return 'other';
 }
@@ -447,10 +469,10 @@ const HARD_TILES = [
   [0, 0, 1, 1],
 ];
 
-/* zxing-wasm (zxing-cpp compilé WASM, v3.1.6 MIT) : SEUL moteur capable de
- * lire l'Aztec petit des étiquettes Chronofresh récentes. Le vieux zxing-js
- * (zxing.umd.js, API 0.x) échoue sur ces photos — vérifié en navigateur.
- * Chargé paresseusement à la première passe difficile. */
+/* zxing-wasm (zxing-cpp compilé WASM, v3.1.6 MIT) : moteur universel —
+ * lit Aztec, DataMatrix, QR/MicroQR, Code128/39/93/Codabar, EAN/UPC, ITF,
+ * PDF417, MaxiCode, DataBar… (formats:[] = tous). Utilisé pour la caméra
+ * (live), la photo et les passes « difficiles ». */
 const ZXWASM_FORMATS = ['Aztec', 'QRCode', 'DataMatrix', 'Code128', 'Code39', 'Code93', 'EAN13', 'EAN8', 'PDF417', 'ITF'];
 let zxWasmPromise = null;
 function loadZxingWasm() {
@@ -468,7 +490,8 @@ function loadZxingWasm() {
 }
 
 let zxWasmReady = null;
-function wasmDecodeImageData(imageData) {
+/** Charge zxing-wasm une seule fois (wasm local, locateFile neutre). */
+export function getWasm() {
   if (!zxWasmReady) {
     zxWasmReady = loadZxingWasm().then((ZW) => {
       if (!ZW?.readBarcodesFromImageData) return null;
@@ -476,7 +499,25 @@ function wasmDecodeImageData(imageData) {
       return ZW;
     }).catch(() => null);
   }
-  return zxWasmReady.then((ZW) => {
+  return zxWasmReady;
+}
+
+/** Décode TOUS les codes d'un ImageData/canvas/image : renvoie [{text, format}]. */
+export async function wasmReadAll(source, opts = {}) {
+  const ZW = await getWasm();
+  if (!ZW) return [];
+  let data = source;
+  try {
+    if (source && typeof source.getContext === 'function') data = source.getContext('2d').getImageData(0, 0, source.width, source.height);
+  } catch { return []; }
+  try {
+    const codes = await ZW.readBarcodesFromImageData(data, { tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true, formats: [], maxNumberOfSymbols: 8, ...opts });
+    return (codes || []).map((c) => ({ text: normalizeScanText(c.text), format: c.format || '' })).filter((c) => c.text);
+  } catch { return []; }
+}
+
+function wasmDecodeImageData(imageData) {
+  return getWasm().then((ZW) => {
     if (!ZW) return null;
     return ZW.readBarcodesFromImageData(imageData, { tryHarder: true, formats: ZXWASM_FORMATS })
       .then((codes) => (codes && codes.length ? codes.map((c) => String(c.text)) : null))
@@ -749,6 +790,7 @@ export function openScanner(stop, opts = {}) {
       <div class="px-4 py-3 flex items-center justify-between border-b border-slate-200">
         <h3 class="font-bold text-slate-900"><i class="fa-solid fa-barcode text-brand-500 mr-1"></i> Scanner</h3>
         <div class="flex items-center">
+          <button type="button" data-zoom class="hidden w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500" title="Zoom"><i class="fa-solid fa-magnifying-glass-plus"></i></button>
           <button type="button" data-torch class="hidden w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500" title="Flash"><i class="fa-solid fa-lightbulb"></i></button>
           <button type="button" data-scan-close class="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500"><i class="fa-solid fa-xmark"></i></button>
         </div>
@@ -766,6 +808,7 @@ export function openScanner(stop, opts = {}) {
           <i class="fa-solid fa-camera"></i> Utiliser une photo de l’étiquette
           <input type="file" accept="image/*" capture="environment" class="hidden" data-scan-photo>
         </label>
+        <button type="button" data-use-fallback class="hidden w-full min-h-[40px] rounded-lg bg-emerald-600 text-white text-xs font-bold"><i class="fa-solid fa-check mr-1"></i>Utiliser ce code</button>
         <div data-scan-status class="text-xs"></div>
       </div>
     </div>
@@ -779,10 +822,13 @@ export function openScanner(stop, opts = {}) {
   let zxingReader = null;
   let stream = null;
   let raf = null;
+  let liveTimer = null;
   let closed = false;
+  const fallbackBtn = overlay.querySelector('[data-use-fallback]');
 
   const cleanup = () => {
     closed = true;
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
     if (raf) cancelAnimationFrame(raf);
     if (scanner) { scanner.stop().then(() => scanner.clear()).catch(() => {}); scanner = null; }
     if (zxingReader) { try { zxingReader.stopContinuousDecode(); } catch {} zxingReader = null; }
@@ -792,14 +838,15 @@ export function openScanner(stop, opts = {}) {
   const classify = classifyScanCode;
 
   const handle = (code, format) => {
-    const value = String(code || '').trim();
+    const value = normalizeScanText(code);
     if (!value || closed) return;
     if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-    const isGepir = classify(value) === 'label';
-    const clean = isGepir ? value.replace(/[\x1e\x1d]/g, ' ').slice(0, 120) : value;
+    const kind = classify(value);
+    const isGepir = kind === 'label' || kind === 'gs1';
+    const clean = kind === 'label' ? value.replace(/[\x1e\x1d]/g, ' ').slice(0, 120) : value;
     const match2 = expected.length ? expected.some((e) => clean.includes(e) || e.includes(clean)) : null;
     status.innerHTML = match2 === null
-      ? `<span class="text-emerald-600"><i class="fa-solid fa-check"></i> ${isGepir ? 'Étiquette complète lue' : 'Code lu'} : ${escapeHtml(clean).slice(0, 80)}</span>`
+      ? `<span class="text-emerald-600"><i class="fa-solid fa-check"></i> ${kind === 'label' ? 'Étiquette complète lue' : kind === 'gs1' ? 'Code GS1 lu' : 'Code lu'} : ${escapeHtml(clean).slice(0, 80)}</span>`
       : match2
         ? `<span class="text-emerald-600"><i class="fa-solid fa-circle-check"></i> Code attendu confirmé : ${escapeHtml(clean).slice(0, 80)}</span>`
         : `<span class="text-amber-600"><i class="fa-solid fa-triangle-exclamation"></i> Code inattendu : ${escapeHtml(clean).slice(0, 80)}</span>`;
@@ -822,7 +869,7 @@ export function openScanner(stop, opts = {}) {
     if (Date.now() - lastHardHunt < 3000) return;
     lastHardHunt = Date.now();
     hardHunting = true;
-    hardDecodeSource(activeVideo, { isLabel: (t) => classify(t) === 'label', budgetMs: 4000 })
+    hardDecodeSource(activeVideo, { isLabel: (t) => ['label', 'gs1'].includes(classify(t)), budgetMs: 4000 })
       .then((r) => { if (r?.label && !closed) handle(r.text, 'aztec'); })
       .catch(() => {})
       .finally(() => { hardHunting = false; });
@@ -830,23 +877,22 @@ export function openScanner(stop, opts = {}) {
   const onCode = (value, format) => {
     if (closed) return;
     const kind = classify(value);
-    if (!preferLabel || kind === 'label') { handle(value, format); return; }
+    if (!preferLabel || kind === 'label' || kind === 'gs1') { handle(value, format); return; }
+    fallback = { value, format };
+    fallbackBtn.classList.remove('hidden');
+    fallbackBtn.dataset.preview = String(value).slice(0, 60);
     if (kind === 'tracking') {
-      fallback = { value, format };
       huntLabelHard();
       status.innerHTML = '<span class="text-brand-600"><i class="fa-solid fa-magnifying-glass mr-1"></i> N° de suivi lu — je cherche encore le QR d’adresse, sinon je l’utiliserai dans quelques secondes.</span>';
       if (!fallbackTimer) fallbackTimer = setTimeout(() => { if (fallback) handle(fallback.value, fallback.format); }, LABEL_WAIT_MS);
-      return;
-    }
-    const now = Date.now();
-    if (now - lastHint > 1500) {
-      lastHint = now;
-      status.innerHTML = '<span class="text-slate-500"><i class="fa-solid fa-qrcode mr-1"></i> Code non reconnu — cadre le QR à droite de l’adresse client.</span>';
+    } else {
+      status.innerHTML = '<span class="text-brand-600"><i class="fa-solid fa-magnifying-glass mr-1"></i> Code lu — je cherche le QR d’adresse de l’étiquette (sinon « Utiliser ce code »).</span>';
     }
   };
 
   overlay.querySelectorAll('[data-scan-close]').forEach((b) => b.addEventListener('click', () => { cleanup(); overlay.remove(); }));
   overlay.querySelector('[data-manual-ok]').addEventListener('click', () => handle(manual.value));
+  fallbackBtn?.addEventListener('click', () => { if (fallback) handle(fallback.value, fallback.format); });
   manual.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') handle(manual.value); });
   manual.focus();
 
@@ -894,47 +940,139 @@ export function openScanner(stop, opts = {}) {
     return video;
   };
 
+  /* ---- caméra : moteur universel (zxing-wasm, tous formats) + natif en appui ---- */
+  const setupCamHints = (s) => {
+    try {
+      const track = s.getVideoTracks()[0];
+      const caps = track?.getCapabilities?.() || {};
+      const adv = [];
+      if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) adv.push({ focusMode: 'continuous' });
+      if (adv.length) track.applyConstraints({ advanced: adv }).catch(() => {});
+      if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+        const zb = overlay.querySelector('[data-zoom]');
+        zb?.classList.remove('hidden');
+        let z = caps.zoom.min;
+        zb?.addEventListener('click', () => {
+          z = z >= caps.zoom.max ? caps.zoom.min : Math.min(caps.zoom.max, Math.max(caps.zoom.min + 0.3, z * 1.6));
+          track.applyConstraints({ advanced: [{ zoom: z }] }).catch(() => {});
+          zb.title = `Zoom ×${z.toFixed(1)}`;
+        });
+      }
+    } catch {}
+  };
+
+  let frameCanvas = null;
+  const grabFrame = (video, maxSide = 0) => {
+    const vw = video.videoWidth || 0, vh = video.videoHeight || 0;
+    if (!vw || !vh) return null;
+    const sc = maxSide ? Math.min(1, maxSide / Math.max(vw, vh)) : 1;
+    const w = Math.max(16, Math.round(vw * sc)), h = Math.max(16, Math.round(vh * sc));
+    if (!frameCanvas) frameCanvas = document.createElement('canvas');
+    if (frameCanvas.width !== w || frameCanvas.height !== h) { frameCanvas.width = w; frameCanvas.height = h; }
+    const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = sc < 1;
+    ctx.drawImage(video, 0, 0, vw, vh, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  };
+  const pickBestText = (list) => list.find((c) => ['label', 'gs1'].includes(classify(c.text))) || list[0] || null;
+
   (async () => {
     const canCamera = !!navigator.mediaDevices?.getUserMedia;
+    if (!canCamera) {
+      reader.innerHTML = '<span class="text-slate-400 text-xs p-6 text-center"><i class="fa-solid fa-keyboard mr-1"></i> Caméra indisponible — saisissez le code ou utilisez une photo.</span>';
+      manual.focus();
+      return;
+    }
+    let supported = null;
+    try { supported = 'BarcodeDetector' in window ? ((await window.BarcodeDetector.getSupportedFormats?.().catch(() => [])) || []) : null; } catch { supported = null; }
+    const wasm = await Promise.race([getWasm(), new Promise((r) => setTimeout(() => r(null), 4000))]);
+    const universal = Boolean(wasm || supported !== null);
 
-    /* Chaîne de décodage : natif si l'Aztec est supporté (rapide), sinon zxing
-       (seul à lire l'Aztec des étiquettes sur les anciens Chrome/WebView/Firefox). */
-    if (canCamera) {
-      const supported = 'BarcodeDetector' in window ? ((await window.BarcodeDetector.getSupportedFormats?.().catch(() => [])) || []) : null;
-      const nativeAztec = supported !== null && (supported.length === 0 || supported.includes('aztec'));
+    if (universal) {
+      try {
+        reader.innerHTML = '<span class="text-slate-400 text-xs"><i class="fa-solid fa-circle-notch fa-spin mr-1"></i> Ouverture caméra…</span>';
+        stream = await getCam();
+        const video = mountVideo(stream);
+        await video.play().catch(() => {});
+        setupCamHints(stream);
+        let detector = null;
+        if (supported !== null) {
+          const wanted = ['aztec', 'qr_code', 'data_matrix', 'code_128', 'code_39', 'code_93', 'ean_13', 'ean_8', 'pdf_417', 'itf', 'codabar', 'upc_a', 'upc_e', 'maxicode']
+            .filter((f) => !supported.length || supported.includes(f));
+          try { if (wanted.length) detector = new window.BarcodeDetector({ formats: wanted }); } catch { detector = null; }
+        }
+        let busy = false, lastCrop = 0, lastNative = 0;
+        const loop = async () => {
+          if (closed) return;
+          if (!busy && video.readyState >= 2) {
+            busy = true;
+            try {
+              let found = null;
+              // 1) natif (rapide) — peut lire plusieurs codes par frame
+              if (detector && Date.now() - lastNative > 60) {
+                lastNative = Date.now();
+                try {
+                  const codes = await detector.detect(video);
+                  if (codes.length) {
+                    const b = pickBest(codes);
+                    found = { text: normalizeScanText(b.rawValue || b.text), format: b.format || '' };
+                  }
+                } catch {}
+              }
+              // 2) zxing-wasm pleine résolution (tous formats, inversés inclus)
+              if (!found && wasm) {
+                const frame = grabFrame(video, 0);
+                if (frame) {
+                  const list = await wasmReadAll(frame, { tryHarder: true, maxNumberOfSymbols: 8 });
+                  found = pickBestText(list);
+                }
+              }
+              // 3) passe « petite Aztec » : tuile centre-droite 1:1 + cubique ×2
+              if (!found && wasm && Date.now() - lastCrop > 1100) {
+                lastCrop = Date.now();
+                const vw = video.videoWidth || 0, vh = video.videoHeight || 0;
+                const crop = cropImageData1to1(video, vw, vh, [0.42, 0.22, 1.0, 0.95]);
+                const big = crop && keysCubicResize(crop, 2);
+                if (big) {
+                  let list = await wasmReadAll(big, { tryHarder: true, maxNumberOfSymbols: 6 });
+                  found = pickBestText(list);
+                  if (!found && list.length === 0) {
+                    list = await wasmReadAll(adaptiveBinImageData(big), { tryHarder: true, maxNumberOfSymbols: 6 });
+                    found = pickBestText(list);
+                  }
+                }
+              }
+              if (found && found.text && !closed) {
+                const kind = classify(found.text);
+                if (kind === 'label' || kind === 'gs1') handle(found.text, found.format);
+                else onCode(found.text, found.format);
+              }
+            } catch {}
+            busy = false;
+          }
+          if (!closed) liveTimer = setTimeout(loop, 90);
+        };
+        reader.querySelector('video')?.addEventListener('loadeddata', () => { /* flux prêt */ }, { once: true });
+        loop();
+        return;
+      } catch (err) {
+        console.warn('[scan] caméra refusée', err);
+        try { if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; } } catch {}
+        reader.innerHTML = '<span class="text-slate-400 text-xs p-6 text-center"><i class="fa-solid fa-video-slash mr-1"></i> Caméra indisponible — saisissez le code ou utilisez une photo.</span>';
+        manual.focus();
+        return;
+      }
+    }
+
+    /* Repli (aucun moteur universel) : chaîne historique zxing-js / html5-qrcode. */
+    try {
       const order = [];
-      if (nativeAztec) order.push('native');
       if (window.ZXing?.BrowserMultiFormatReader) order.push('zxing');
-      if (supported !== null && !order.includes('native')) order.push('native');
       if (window.Html5Qrcode) order.push('html5');
-
       for (const engine of order) {
         if (closed) return;
         try {
-          if (engine === 'native') {
-            const supported = (await window.BarcodeDetector.getSupportedFormats?.()) || [];
-            const wanted = ['aztec', 'qr_code', 'data_matrix', 'code_128', 'code_39', 'code_93', 'ean_13', 'ean_8', 'pdf_417', 'itf', 'codabar']
-              .filter((f) => !supported.length || supported.includes(f));
-            stream = await getCam();
-            const video = mountVideo(stream);
-            await video.play();
-            const detector = new window.BarcodeDetector({ formats: wanted });
-            const loop = async () => {
-              if (closed) return;
-              try {
-                const codes = await detector.detect(video);
-                if (codes.length) {
-                  const best = pickBest(codes);
-                  if (classify(best.rawValue) === 'label') { handle(best.rawValue, best.format); return; }
-                  onCode(best.rawValue, best.format);
-                  if (closed) return;
-                }
-              } catch {}
-              raf = requestAnimationFrame(loop);
-            };
-            loop();
-            return;
-          }
           if (engine === 'zxing') {
             const Z = window.ZXing;
             const hints = new Map([
@@ -948,7 +1086,8 @@ export function openScanner(stop, opts = {}) {
             reader.innerHTML = '<span class="text-slate-400 text-xs"><i class="fa-solid fa-circle-notch fa-spin mr-1"></i> Ouverture caméra…</span>';
             stream = await getCam();
             const video = mountVideo(stream);
-            await video.play();
+            await video.play().catch(() => {});
+            setupCamHints(stream);
             zxingReader = new Z.BrowserMultiFormatReader(hints, { delayBetweenScanAttempt: 200 });
             zxingReader.decodeFromVideoElement(video, (result) => {
               if (!result || closed || !result.text) return;
@@ -975,7 +1114,7 @@ export function openScanner(stop, opts = {}) {
           reader.innerHTML = '<span class="text-slate-400 text-xs"><i class="fa-solid fa-circle-notch fa-spin mr-1"></i> Nouvelle tentative…</span>';
         }
       }
-    }
+    } catch {}
 
     reader.innerHTML = '<span class="text-slate-400 text-xs p-6 text-center"><i class="fa-solid fa-keyboard mr-1"></i> Caméra indisponible — saisissez le code ou utilisez une photo.</span>';
     manual.focus();
@@ -986,21 +1125,29 @@ export function openScanner(stop, opts = {}) {
     const file = ev.target.files?.[0];
     ev.target.value = '';
     if (!file) return;
-    if (!window.ZXing?.BrowserMultiFormatReader) {
-      status.innerHTML = '<span class="text-amber-600">Décodeur photo non chargé — vérifiez la connexion (le script zxing manque).</span>';
-      return;
-    }
     status.innerHTML = '<span class="text-brand-600"><i class="fa-solid fa-circle-notch fa-spin mr-1"></i> Analyse de la photo…</span>';
     const url = URL.createObjectURL(file);
     try {
       const img = new Image();
       await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = url; });
-      /* Passe difficile : pleine-image puis tuiles recadrées × upscale ×
-       * binarisation — les Aztec petits des étiquettes Chronofresh ne sont
-       * jamais lus en pleine frame par zxing-js. */
-      const r = await hardDecodeSource(img, { isLabel: (t) => classify(t) === 'label', budgetMs: 12000 });
+      /* 1) passe rapide zxing-wasm sur l'image (tous formats), 2) passe difficile
+       * (tuiles 1:1 + cubique Keys + seuil adaptatif) pour les petites Aztec. */
+      let hit = null;
+      try {
+        const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+        const sc = Math.min(1, 2400 / Math.max(iw, ih));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(iw * sc); canvas.height = Math.round(ih * sc);
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        const list = await wasmReadAll(canvas, { tryHarder: true, maxNumberOfSymbols: 8 });
+        hit = list.find((c) => ['label', 'gs1'].includes(classify(c.text))) || list[0] || null;
+      } catch {}
+      if (!hit) {
+        const r = await hardDecodeSource(img, { isLabel: (t) => ['label', 'gs1'].includes(classify(t)), budgetMs: 12000 });
+        if (r) hit = { text: r.text, format: '' };
+      }
       URL.revokeObjectURL(url);
-      if (r) handle(r.text);
+      if (hit) handle(hit.text, hit.format);
       else status.innerHTML = '<span class="text-amber-600">Aucun code lisible sur la photo — recadrez sur le QR de l’étiquette.</span>';
     } catch {
       URL.revokeObjectURL(url);

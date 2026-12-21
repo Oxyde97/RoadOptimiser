@@ -484,7 +484,41 @@ function normalizeGepir(text) {
     .replace(/\u241e/g, GEPIR_RS)
     .replace(/\u241d/g, GEPIR_GS)
     .replace(/\u241f/g, GEPIR_US)
-    .replace(/\u2420/g, ' ');
+    .replace(/\u2420/g, ' ')
+    .replace(/^\]([A-Za-z][0-9])/, '');
+}
+
+/** Parse un code GS1 (DataMatrix/Code128-GS1/QR-GS1) : AIs 00 SSCC, 01 GTIN,
+ *  420 code postal, 90x interne. Accepte brut (\x1d) ou lisible « (01)… ».
+ *  Renvoie { tracking, gtin, recipient:{zip}, fullAddress, display, raw } ou null. */
+export function parseGs1(raw) {
+  let t = normalizeGepir(raw).replace(/\u0000/g, '').trim();
+  if (!t) return null;
+  if (/\(\d{2,3}\)/.test(t)) t = t.replace(/\((\d{2,3})\)/g, GEPIR_GS + '$1');
+  if (!t.startsWith(GEPIR_GS)) t = GEPIR_GS + t;
+  t = t.replace(/\x1e/g, GEPIR_GS);
+  // Tokenisation séquentielle des AIs (longueurs fixes connues, 420 variable 3-5).
+  const f = {};
+  let i = 0;
+  while (i < t.length) {
+    if (t[i] === GEPIR_GS) { i++; continue; }
+    const ai = t.slice(i, i + 2);
+    if (ai === '00') { f.sscc = t.slice(i + 2, i + 20); i += 20; }
+    else if (ai === '01' || ai === '02') { f.gtin = t.slice(i + 2, i + 16); i += 16; }
+    else if (ai === '37') { const m = t.slice(i + 2).match(/^\d{1,8}/); if (!m) break; f.count = Number(m[0]); i += 2 + m[0].length; }
+    else if (ai === '42' && t[i + 2] === '0') {
+      const m = t.slice(i + 3).match(/^\d{3,5}/); if (!m) break;
+      f.zip = m[0]; i += 3 + m[0].length;
+    }
+    else break;
+  }
+  const tracking = f.sscc || f.gtin || null;
+  if (!tracking) return null;
+  const out = { tracking, gtin: f.gtin || null, count: f.count || null, recipient: {}, raw: String(raw || '') };
+  if (f.zip && isValidFrenchCP(f.zip)) out.recipient.zip = f.zip;
+  out.fullAddress = out.recipient.zip || '';
+  out.display = tracking;
+  return out;
 }
 
 export function looksLikeGepirLabel(text) {

@@ -2,9 +2,14 @@
 // classification + parse GEPIR (payloads réels Chronofresh 2026)
 import fs from 'node:fs';
 
-const payloads = JSON.parse(fs.readFileSync('/tmp/roopt-test/scan_payloads.json', 'utf8'));
-const GEPIR = payloads.aztec1;      // séparateurs visibles U+241D…
-const CODE128 = payloads.code128_1;
+/* Payloads réels (PII) volontairement hors dépôt : s'ils sont absents, on
+ * utilise des équivalents synthétiques pour la classification et on saute
+ * les assertions de parseLabelPayload qui dépendent des vraies étiquettes. */
+const PAYLOADS = process.env.ROOPT_PAYLOADS || '/tmp/roopt-test/scan_payloads.json';
+const payloads = fs.existsSync(PAYLOADS) ? JSON.parse(fs.readFileSync(PAYLOADS, 'utf8')) : null;
+if (!payloads) console.log('(payloads réels absents — assertions parseLabelPayload réelles sautées)');
+const GEPIR = payloads ? payloads.aztec1 : '[)>01020064420\u241dGEOP\u241dG03\u241fXU527855863652\u241e07\u241dG03';
+const CODE128 = payloads ? payloads.code128_1 : '0064420XU527855863652562901M';
 
 /* ---------- polyfills DOM minimaux ---------- */
 globalThis.ImageData = class ImageData {
@@ -62,6 +67,7 @@ ok('Code128 neuf -> tracking', classifyScanCode(CODE128) === 'tracking');
 ok('Code128 avec espaces -> tracking', classifyScanCode('0064 420X U527 8558 6365 2967 901A') === 'tracking');
 ok('bruit -> other', classifyScanCode('bonjour') === 'other');
 
+if (payloads) {
 console.log('parseLabelPayload (payloads réels)');
 const l1 = parseLabelPayload(payloads.aztec1);
 ok('label1 tracking', l1?.tracking === 'XU527855863652');
@@ -89,6 +95,8 @@ const lc = parseLabelPayload(compact);
 ok('compact -> tracking récupéré', lc?.tracking === 'XU527855863652');
 ok('compact -> zip récupéré', lc?.recipient?.zip === '64420');
 ok('non-GEPIR -> null', parseLabelPayload('juste du texte') === null);
+
+}
 
 console.log('parseParcelBarcode (Code128 nouveaux formats)');
 ok('c128_1 cp 64420', parseParcelBarcode(CODE128)?.cp === '64420');

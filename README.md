@@ -78,7 +78,7 @@ Node.js 24 **zéro dépendance npm** : `node:http`, `node:sqlite`, `node:crypto`
 | `manifest.json` | PWA installable (icônes PNG + maskable) |
 | `icons/` | Logo vectoriel (anneau+fente+barre), favicon, 192/512/maskable/apple-touch |
 
-CDN uniquement : Tailwind, FontAwesome 6.4, Leaflet 1.9.4, Chart.js 4.4, html5-qrcode 2.3.8.
+CDN uniquement : Tailwind, FontAwesome 6.4, Leaflet 1.9.4, Chart.js 4.4, html5-qrcode 2.3.8. Vendorisés (hors-ligne) : `zxing.umd.js` (repli legacy), `zxing-wasm.iife.js` + `zxing_reader.wasm` (moteur de scan principal).
 
 ## Optimisation
 1. Regroupement en unités indivisibles : `teamGroup`, paires `pickup`↔`pairedWith`, arrêts simples.
@@ -92,8 +92,8 @@ CDN uniquement : Tailwind, FontAwesome 6.4, Leaflet 1.9.4, Chart.js 4.4, html5-q
 Matrice routière OSRM/Valhalla si disponibles, sinon estimation haversine × facteur route ; fenêtres pénalisées, capacités/compétences bloquantes.
 
 ## POD & scan
-Signature tactile (canvas), photos compressées (max 6), formulaire POD configurable (check/texte/nombre/photo/signature), notes, horodatage, GPS. Scan : caméra HTTPS (`html5-qrcode` ou `BarcodeDetector`) ou saisie manuelle ; **lecture Code 128 → extraction du code postal** (`0064 260X…` → 64260) → géocodage → création de commande pré-remplie (nom Colis, n° de suivi en notes, codes vérifiés à la livraison). Feuille POD imprimable.
-
+Signature tactile (canvas), photos compressées (max 6), formulaire POD configurable (check/texte/nombre/photo/signature), notes, horodatage, GPS. **Scan universel (v5.11)** : moteur unique **zxing-wasm (zxing-cpp)** sur chaque frame caméra — tous formats (Aztec, DataMatrix, QR/MicroQR, Code128/39/93, EAN/UPC, ITF, PDF417, MaxiCode, DataBar), codes inversés et pivotés inclus ; `BarcodeDetector` natif en appui rapide quand disponible ; passe complémentaire « petite Aztec » (tuile centre-droite 1:1 + agrandissement cubique ×2 + seuil adaptatif) toutes les ~1,1 s. Mise au point continue + bouton zoom si le matériel l'expose, flash. Photo d'étiquette (zxing-wasm puis passe difficile), saisie manuelle.
+Lecture : **GEPIR** (Aztec Chronopost/Chronofresh) → destinataire complet ; **GS1** (DataMatrix/128/QR : AIs 00 SSCC, 01 GTIN, 420 code postal, 37 colis ; forme brute ou « (01)…(420)64000 ») → suivi + CP + géocodage ; **Code 128** → code postal + suivi ; **tout autre code lisible** (QR libre, URL…) n'est plus rejeté : bouton « Utiliser ce code » pendant le scan, puis archivé en notes de l'arrêt. Normalisation des préfixes AIM (`]C1`, `]d2`…) et des symboles de contrôle U+241D..U+2420.
 ## Impression
 Feuille de route A4 par conducteur (arrêts, créneaux, téléphone, notes, cases « fait »), puis POD des arrêts terminés. Bouton Imprimer dans l'en-tête et Tournées.
 
@@ -104,7 +104,7 @@ Feuille de route A4 par conducteur (arrêts, créneaux, téléphone, notes, case
 - SSO LDAP (#23), notifications SMS/e-mail automatiques (#25) : non implémentés
 
 ## Historique des versions
-v3 statique complet (scan, dépôt dynamique, PWA, mobile) · v4 comptes + backend API Docker · v4.1 gate obligatoire (admin→back-office, chauffeur→commandes) · v4.2 dépôt/geocodage carte · renommage **RoadOptimiser** + logo vectoriel · v5 planificateur chauffeur scopé + Suivi temps réel · v5.1 ordre des onglets, backup scope fiable, GPS manuel + Photon · v5.2 centralisation comptes chauffeur multi-appareils (semaine, saut auto, re-pull 60 s) · v5.3 espace de travail admin centralisé (`/api/ws`) · v5.4 autodéfense par score de richesse · v5.5 bandeau + badge de sync · v5.6 chauffeur autonome (upsert, sync à chaque édition) · v5.7 scan étiquette transporteur : le code Aztec (GEPIR) remplit nom/adresse/tél/e-mail/poids/notes du formulaire Nouvel arrêt — caméra native, fallback zxing local hors-ligne, photo et saisie manuelle · v5.8/5.9 scanner durci (zxing-wasm vendorisé, tuiles + agrandissement cubique, seuil adaptatif) · **v5.10 temps réel WebSocket, suivi client par code, export CSV du Suivi, garde-fous anti-écrasement, bouton Route réparé, date admin recadrée sur aujourd'hui**.
+v3 statique complet (scan, dépôt dynamique, PWA, mobile) · v4 comptes + backend API Docker · v4.1 gate obligatoire (admin→back-office, chauffeur→commandes) · v4.2 dépôt/geocodage carte · renommage **RoadOptimiser** + logo vectoriel · v5 planificateur chauffeur scopé + Suivi temps réel · v5.1 ordre des onglets, backup scope fiable, GPS manuel + Photon · v5.2 centralisation comptes chauffeur multi-appareils (semaine, saut auto, re-pull 60 s) · v5.3 espace de travail admin centralisé (`/api/ws`) · v5.4 autodéfense par score de richesse · v5.5 bandeau + badge de sync · v5.6 chauffeur autonome (upsert, sync à chaque édition) · v5.7 scan étiquette transporteur : le code Aztec (GEPIR) remplit nom/adresse/tél/e-mail/poids/notes du formulaire Nouvel arrêt — caméra native, fallback zxing local hors-ligne, photo et saisie manuelle · v5.8/5.9 scanner durci (zxing-wasm vendorisé, tuiles + agrandissement cubique, seuil adaptatif) · **v5.10 temps réel WebSocket, suivi client par code, export CSV du Suivi, garde-fous anti-écrasement, bouton Route réparé, date admin recadrée sur aujourd'hui** · **v5.11 scan universel : zxing-wasm sur chaque frame caméra (tous formats), GS1 DataMatrix/128 + repli « tout code lisible », zoom/mise au point continue**.
 
 L'URL technique `/roadoptimizur/` et les clés `roadoptimizur.*` sont conservées volontairement (préserve PWA installées et données locales) ; le nom visible est RoadOptimiser.
 
