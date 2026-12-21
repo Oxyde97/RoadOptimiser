@@ -47,6 +47,7 @@ let lastWsPushAt = 0;
 let liveRefreshTimer = null;
 let remoteWsTimer = null;
 
+const APP_RELEASE = '5.11';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const panel = () => document.getElementById('panel');
@@ -1846,7 +1847,7 @@ function renderSettings() {
           <button type="button" data-action="settings-reset" class="min-h-[40px] bg-red-50 border border-red-200 rounded-lg text-[11px] font-bold text-red-600"><i class="fa-solid fa-trash-can mr-1"></i>Réinitialiser</button>
         </div>
         <button type="button" data-action="settings-install" class="w-full min-h-[40px] bg-slate-900 text-white rounded-lg text-[11px] font-bold"><i class="fa-solid fa-download mr-1"></i>Installer l’application (PWA)</button>
-        <p class="text-[10px] text-slate-400">RoadOptimiser v3 · 100% local · SSO/API/SMS temps réel : phase 2 (serveur requis)</p>
+        <p class="text-[10px] text-slate-400">RoadOptimiser v${APP_RELEASE} · synchronisation serveur · temps réel WebSocket · SSO/SMS automatiques : phase 2</p>
       </section>
     </div>`;
 }
@@ -2530,6 +2531,8 @@ function handleDragEnd() {
 /* ------------------------------------------------------------------ */
 
 function bindHeader() {
+  const av = document.getElementById('app-version');
+  if (av) av.textContent = `RoadOptimiser v${APP_RELEASE}`;
   const tabs = document.getElementById('planner-tabs');
   tabs?.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-tab]');
