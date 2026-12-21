@@ -24,7 +24,7 @@ globalThis.window = {
 };
 
 const { normalizeScanText, classifyScanCode, looksLikeGs1, wasmReadAll } = await import('/home/oxyde/.hermes/git/RoadOptimiser/pod.js');
-const { parseGs1 } = await import('/home/oxyde/.hermes/git/RoadOptimiser/storage.js');
+const { parseGs1, extractAddressFromText, hasPostalAddress, parseLabelPayload } = await import('/home/oxyde/.hermes/git/RoadOptimiser/storage.js');
 
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = '') => { if (cond) { pass++; console.log('  ✓ ' + name); } else { fail++; console.log('  ✗ ' + name + ' ' + extra); } };
@@ -59,6 +59,26 @@ const d = parseGs1('\x1d00' + '123456789012345678' + '\x1d42064530');
 ok('SSCC 18 prioritaire', d?.tracking === '123456789012345678' && d?.recipient?.zip === '64530', JSON.stringify(d));
 ok('CP invalide ignoré', parseGs1('\x1d0101234567890128\x1d42099999')?.recipient?.zip === undefined);
 ok('non-GS1 -> null', parseGs1('XU527855863652') === null);
+
+
+console.log('extractAddressFromText (QR libre / URL / vCard / clé-valeur)');
+const e1 = extractAddressFromText('12 Rue Carnot 64000 Pau');
+ok('rue + CP + ville', e1?.street === '12 Rue Carnot' && e1?.zip === '64000' && e1?.city === 'Pau', JSON.stringify(e1));
+const e2 = extractAddressFromText('Nom: Martin Livraison\nAdresse: 5 rue de la République, 64160 Morlaàs\nTél: 06 12 34 56 78');
+ok('clé-valeur nom/adresse/tél', e2?.name === 'Martin Livraison' && /5 rue de la R[ée]publique/i.test(e2?.street || '') && e2?.zip === '64160' && e2?.phone === '06 12 34 56 78', JSON.stringify(e2));
+const e3 = extractAddressFromText('https://exemple.fr/livr?adresse=12+rue+de+la+Paix+75002+Paris&dest=Jean');
+ok('URL param adresse', e3?.street === '12 rue de la Paix' && e3?.zip === '75002' && e3?.city === 'Paris' && e3?.name === 'Jean', JSON.stringify(e3));
+const e4 = extractAddressFromText('BEGIN:VCARD\nFN:Jean Dupont\nTEL:0611223344\nADR:;;10 rue du Port;64200;BIARRITZ;France\nEND:VCARD');
+ok('vCard', e4?.name === 'Jean Dupont' && e4?.street === '10 rue du Port' && e4?.zip === '64200' && e4?.phone === '0611223344', JSON.stringify(e4));
+ok('hasPostalAddress rue', hasPostalAddress('12 Rue Carnot 64000 Pau') === true);
+ok('hasPostalAddress CP seul', hasPostalAddress('Livrer au 64000') === true);
+ok('hasPostalAddress url sans adr', hasPostalAddress('https://exemple.fr/?id=42') === false);
+ok('hasPostalAddress bruit', hasPostalAddress('bonjour') === false);
+
+console.log('parseLabelPayload — adresse complétée par extraction générique');
+const fakeGepir = '[)>01020064420\u241dGEOP\u241dG03\u241fSociete Test\u241f\u241f\u241f0638409620\u241f\u241d12 Rue Carnot\u241d64000 PAU\u241e07\u241dG03\u241fXU527855863652';
+const lg = parseLabelPayload(fakeGepir);
+ok('adresse récupérée hors segment 01', Boolean(lg && lg.fullAddress && /rue Carnot/i.test(lg.fullAddress) && lg.recipient.city === 'PAU'), JSON.stringify(lg && { a: lg.fullAddress, c: lg.recipient.city }));
 
 console.log('wasmReadAll (faux zxing-wasm)');
 const res = await wasmReadAll(new ImageData(10, 10));

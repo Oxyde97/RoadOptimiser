@@ -15,7 +15,7 @@ import {
   exportJSON, importJSONFile, parseCSV, csvRowToStop, stopsToCSV, download, csvStopsFilename,
   todayISO, addDaysISO, mondayISO, formatDateFR, formatDateTimeFR, ensureDate,
   getDriver, getStop, getDriverRoute, uid, minutesFromHHMM, isoAt,
-  parseParcelBarcode, parseLabelPayload, parseGs1,
+  parseParcelBarcode, parseLabelPayload, parseGs1, extractAddressFromText,
 } from './storage.js';
 import { auth, api, mountLogin, logout, requireGate, showGateAgain, resolveApi } from './auth.js';
 import { liveChannel } from './live.js';
@@ -457,8 +457,17 @@ async function handleParcelScan(value) {
   if (gepir?.tracking || gs1?.tracking) value = gepir?.tracking || gs1.tracking;
   const info = parseParcelBarcode(value);
   if (!info || !info.tracking) {
-    toast(raw0 ? 'Code lu (non étiqueté) — ajouté en notes.' : 'Code illisible.', raw0 ? 'info' : 'error');
-    if (!raw0) return;
+    if (!raw0) { toast('Code illisible.', 'error'); return; }
+    const ex = extractAddressFromText(raw0);
+    if (ex && (ex.fullAddress || ex.name)) {
+      const preset = { name: ex.name || 'Colis (QR adresse)', address: ex.fullAddress || '', notes: `Code scanné : ${raw0.slice(0, 300)}`, barcodes: [raw0.slice(0, 200)] };
+      if (ex.phone) preset.phone = ex.phone;
+      if (ex.email) preset.email = ex.email;
+      toast(ex.fullAddress ? `Adresse détectée : ${ex.fullAddress}` : 'QR lu.', 'info');
+      openStopModal(null, null, preset);
+      return;
+    }
+    toast('Code lu (non étiqueté) — ajouté en notes.', 'info');
     openStopModal(null, null, { name: raw0.startsWith('http') ? 'Colis (QR lien)' : `Colis ${raw0.slice(0, 12)}`, notes: `Code scanné : ${raw0.slice(0, 300)}`, barcodes: [raw0.slice(0, 200)] });
     return;
   }
@@ -485,42 +494,69 @@ async function handleParcelScan(value) {
   openStopModal(null, null, preset);
 }
 
-/** Remplit le formulaire « Nouvel arrêt » depuis un scan d'étiquette.
- *  Aztec/GEPIR → tous les champs destinataire ; Code128 simple → suivi + CP. */
+/** Géocodage du formulaire d'arrêt (champ adresse + lat/lng + libellé). */
+function geocodeStopForm(form, address) {
+  if (!address) return;
+  const latI = form.querySelector('[name=lat]'); const lngI = form.querySelector('[name=lng]');
+  const addrI = form.querySelector('[data-address]'); const lab = form.querySelector('[data-geo-label]');
+  if (!latI || Number(latI.value)) return;
+  if (lab) lab.textContent = 'Géocodage en cours…';
+  geocode(address).then((geo) => {
+    if (!geo) { if (lab) lab.textContent = 'Adresse introuvable — vérifiez la saisie.'; return; }
+    latI.value = geo.lat; lngI.value = geo.lng;
+    if (addrI && !addrI.value.trim()) addrI.value = address;
+    if (lab) lab.textContent = `GPS ${geo.lat.toFixed(5)}, ${geo.lng.toFixed(5)} — ${String(geo.display).slice(0, 70)}`;
+  }).catch(() => {});
+}
+
+/** Remplit le formulaire « Nouvel arrêt » depuis un scan.
+ *  GEPIR/GS1 → destinataire complet ; Code128 → suivi + CP ; tout autre code
+ *  lisible → adresse/contacts extraits du texte (QR libre, URL, vCard, « Clé: valeur »). */
 function fillStopFormFromScan(form, v) {
   const raw0 = String(v || '').trim();
   const label = parseLabelPayload(raw0);
   const gs1 = label ? null : parseGs1(raw0);
+  const ex = extractAddressFromText(raw0);
   const simpleTracking = !label && !gs1 && /^[%A-Za-z0-9.\-/+]{8,}$/.test(raw0);
   const info = label
     ? { tracking: label.tracking || '', cp: label.recipient?.zip || null, raw: raw0 }
     : gs1
       ? { tracking: gs1.tracking || '', cp: gs1.recipient?.zip || null, raw: raw0 }
       : simpleTracking ? parseParcelBarcode(raw0) : null;
+  const q = (n) => form.querySelector(`[name=${n}]`);
+  const nameI = q('name'); const addrI = form.querySelector('[data-address]');
+  const noteI = q('notes'); const hid = q('barcodes');
+  const phoneI = q('phone'); const mailI = q('email');
+  const rawClean = raw0.replace(/[\x1d\x1e\x1f]/g, ' ').slice(0, 300);
+
   if (!info || !info.tracking) {
-    /* Code lisible mais générique (QR libre, URL, texte) : on l'archive en notes. */
-    const q0 = (n) => form.querySelector(`[name=${n}]`);
-    const noteI0 = q0('notes'); const hid0 = q0('barcodes'); const nameI0 = q0('name');
-    if (raw0 && noteI0 && !String(noteI0.value).includes('Code scanné')) noteI0.value = (noteI0.value ? noteI0.value + '\n' : '') + `Code scanné : ${raw0.slice(0, 300)}`;
-    if (raw0 && hid0) hid0.value = [...new Set([...String(hid0.value || '').split('|').filter(Boolean), raw0.slice(0, 200)])].join('|');
-    if (raw0 && nameI0 && !nameI0.value.trim()) nameI0.value = raw0.startsWith('http') ? 'Colis (QR lien)' : `Colis ${raw0.slice(0, 12)}`;
+    /* Pas de n° de suivi : un QR peut quand même porter l'adresse de livraison. */
+    if (raw0 && ex && (ex.fullAddress || ex.name || ex.phone)) {
+      if (nameI && !nameI.value.trim()) nameI.value = ex.name || (raw0.startsWith('http') ? 'Colis (QR lien)' : `Colis ${raw0.slice(0, 12)}`);
+      if (addrI && !addrI.value.trim() && ex.fullAddress) addrI.value = ex.fullAddress;
+      if (phoneI && !phoneI.value.trim() && ex.phone) phoneI.value = ex.phone;
+      if (mailI && !mailI.value.trim() && ex.email) mailI.value = ex.email;
+      if (noteI && !String(noteI.value).includes('Code scanné')) noteI.value = (noteI.value ? noteI.value + '\n' : '') + `Code scanné : ${rawClean}`;
+      if (hid) hid.value = [...new Set([...String(hid.value || '').split('|').filter(Boolean), raw0.slice(0, 200)])].join('|');
+      geocodeStopForm(form, ex.fullAddress || '');
+      toast(ex.fullAddress ? `Adresse détectée : ${ex.fullAddress} — géocodage…` : 'QR lu — champs remplis.', 'success', 4500);
+      return;
+    }
+    if (raw0 && noteI && !String(noteI.value).includes('Code scanné')) noteI.value = (noteI.value ? noteI.value + '\n' : '') + `Code scanné : ${rawClean}`;
+    if (raw0 && hid) hid.value = [...new Set([...String(hid.value || '').split('|').filter(Boolean), raw0.slice(0, 200)])].join('|');
+    if (raw0 && nameI && !nameI.value.trim()) nameI.value = raw0.startsWith('http') ? 'Colis (QR lien)' : `Colis ${raw0.slice(0, 12)}`;
     toast(raw0 ? 'Code lu (non étiqueté) — ajouté aux notes, complétez l’adresse.' : 'Code illisible.', raw0 ? 'info' : 'error', 4500);
     return;
   }
-  const q = (n) => form.querySelector(`[name=${n}]`);
-  const nameI = q('name');
-  const addrI = form.querySelector('[data-address]');
-  const latI = q('lat');
-  const lngI = q('lng');
-  const noteI = q('notes');
-  const hid = q('barcodes');
-  const addrForGeo = label ? label.fullAddress : gs1 ? (gs1.fullAddress || info.cp || '') : (info.cp || '');
+
+  const exAddr = label?.fullAddress || ex?.fullAddress || gs1?.fullAddress || '';
+  const addrForGeo = exAddr || info.cp || '';
   if (label) {
     const r = label.recipient;
     if (nameI && !nameI.value.trim()) nameI.value = r.company || r.name || `Colis ${String(label.tracking).slice(-8)}`;
     if (addrI && !addrI.value.trim() && label.fullAddress) addrI.value = label.fullAddress;
-    const phoneI = q('phone'); if (phoneI && !phoneI.value.trim() && r.phone) phoneI.value = r.phone;
-    const mailI = q('email'); if (mailI && !mailI.value.trim() && r.email) mailI.value = r.email;
+    if (phoneI && !phoneI.value.trim() && r.phone) phoneI.value = r.phone;
+    if (mailI && !mailI.value.trim() && r.email) mailI.value = r.email;
     const wI = q('weightKg'); if (wI && !Number(wI.value) && label.weightKg) wI.value = label.weightKg;
     if (noteI && !String(noteI.value).includes('N° de suivi')) {
       const bits = [
@@ -533,26 +569,18 @@ function fillStopFormFromScan(form, v) {
       noteI.value = (noteI.value ? noteI.value + '\n' : '') + bits.join('\n');
     }
   } else {
-    if (nameI && !nameI.value.trim()) nameI.value = `Colis ${info.tracking.slice(-8)}`;
-    if (addrI && info.cp && !addrI.value.trim()) addrI.value = info.cp;
+    if (nameI && !nameI.value.trim()) nameI.value = ex?.name || `Colis ${info.tracking.slice(-8)}`;
+    if (addrI && !addrI.value.trim()) { if (exAddr) addrI.value = exAddr; else if (info.cp) addrI.value = info.cp; }
+    if (phoneI && !phoneI.value.trim() && ex?.phone) phoneI.value = ex.phone;
+    if (mailI && !mailI.value.trim() && ex?.email) mailI.value = ex.email;
     if (noteI && !String(noteI.value).includes('N° de suivi')) noteI.value = (noteI.value ? noteI.value + '\n' : '') + `N° de suivi : ${info.raw}`;
   }
   if (hid) {
     const cur = String(hid.value || '').split('|').filter(Boolean);
-    const rawShort = String(info.raw).replace(/[\x1e\x1d\x1f\u241d\u241e\u241f\u2420]/g, ' ').slice(0, 200);
-    hid.value = [...new Set([...cur, info.tracking, rawShort])].join('|');
+    hid.value = [...new Set([...cur, info.tracking, rawClean.slice(0, 200)])].join('|');
   }
-  if (addrForGeo && latI && !Number(latI.value)) {
-    const lab = form.querySelector('[data-geo-label]');
-    if (lab) lab.textContent = 'Géocodage en cours…';
-    geocode(addrForGeo).then((geo) => {
-      if (!geo) { if (lab) lab.textContent = 'Adresse introuvable — vérifiez la saisie.'; return; }
-      latI.value = geo.lat; lngI.value = geo.lng;
-      if (addrI && !addrI.value.trim()) addrI.value = addrForGeo;
-      if (lab) lab.textContent = `GPS ${geo.lat.toFixed(5)}, ${geo.lng.toFixed(5)} — ${String(geo.display).slice(0, 70)}`;
-    }).catch(() => {});
-  }
-  toast(label ? `Étiquette lue : ${label.recipient.city || label.recipient.zip || ''} — champs remplis.` : gs1 ? 'Code GS1 lu — suivi et code postal remplis.' : 'Code-barres ajouté à la commande.', 'success');
+  geocodeStopForm(form, addrForGeo);
+  toast(label ? `Étiquette lue : ${label.recipient.city || label.recipient.zip || ''} — champs remplis.` : gs1 ? 'Code GS1 lu — suivi et code postal remplis.' : (exAddr ? `Adresse détectée : ${exAddr} — géocodage…` : 'Code-barres ajouté à la commande.'), 'success');
 }
 
 function openStopModal(stop = null, presetDate = null, preset = null) {

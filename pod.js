@@ -4,6 +4,8 @@
  * scan code-barres, géolocalisation, horodatage. Feuille POD imprimable.
  */
 
+import { hasPostalAddress } from './storage.js';
+
 export function escapeHtml(value) {
   if (value === null || value === undefined) return '';
   return String(value)
@@ -877,7 +879,7 @@ export function openScanner(stop, opts = {}) {
   const onCode = (value, format) => {
     if (closed) return;
     const kind = classify(value);
-    if (!preferLabel || kind === 'label' || kind === 'gs1') { handle(value, format); return; }
+    if (!preferLabel || kind === 'label' || kind === 'gs1' || (kind === 'other' && hasPostalAddress(value))) { handle(value, format); return; }
     fallback = { value, format };
     fallbackBtn.classList.remove('hidden');
     fallbackBtn.dataset.preview = String(value).slice(0, 60);

@@ -521,6 +521,84 @@ export function parseGs1(raw) {
   return out;
 }
 
+/* ------------------------------------------------------------------ */
+/* Extraction d'adresse générique (QR libre, texte, URL, vCard…)       */
+/* ------------------------------------------------------------------ */
+
+const RE_STREET = /\b(\d{1,4}(?:\s?(?:bis|ter))?\s*,?\s+(?:rue|avenue|av\.?|boulevard|bd|chemin|ch\.?|route|rte|impasse|place|pl\.?|all[ée]e|quai|cours|faubourg|fbg|r[ée]sidence|lieu[- ]?dit|lotissement|hameau|ham\.?|promenade|passage|voie|square|villa|clos|sentier|traverse|mont[ée]e|cit[ée]|zone industrielle|zone artisanale|z\.?\s?[ia]\.?|parc)\b[^;|\n\r]{0,60})/i;
+const RE_CP_CITY = /\b(?:F[-\s]?)?(\d{5})\b[\s,–-]*([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’\- ]{2,32})/;
+const RE_CITY_CP = /\b([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’\- ]{2,32})[\s,–-]+(?:F[-\s]?)?(\d{5})\b/;
+
+function cpCityFrom(text) {
+  const t = String(text || '');
+  let m = t.match(RE_CP_CITY);
+  if (m && isValidFrenchCP(m[1])) return { zip: m[1], city: m[2].trim() };
+  m = t.match(RE_CITY_CP);
+  if (m && isValidFrenchCP(m[2])) return { zip: m[2], city: m[1].trim() };
+  return null;
+}
+
+/** Extrait une adresse de livraison d'un texte quelconque : QR libre
+ *  (« 12 rue X, 64000 Pau », « Nom: … Adresse: … »), URL avec paramètres
+ *  (adresse/address/dest/to…), vCard (FN/ADR/TEL/EMAIL), lignes "Clé: valeur".
+ *  Renvoie { name, phone, email, street, zip, city, fullAddress } ou null. */
+export function extractAddressFromText(raw) {
+  const t = normalizeGepir(raw).replace(/[\x1d\x1e\x1f]/g, '\n').replace(/\r/g, '\n');
+  if (!t.trim()) return null;
+  const out = {};
+  const take = (o) => { for (const k of Object.keys(o)) if (o[k] && !out[k]) out[k] = o[k]; };
+
+  // 1) URL : paramètres utiles (adresse, destinataire, téléphone…)
+  const urlM = t.match(/https?:\/\/[^\s"'<>]+/i);
+  if (urlM) {
+    try {
+      const u = new URL(urlM[0]);
+      for (const [k, v] of u.searchParams) {
+        if (!v) continue;
+        if (!out.street && /^(adr|addr|address|adresse|dest|destination|to|livr|deliver)/i.test(k) && /\d/.test(v)) { const sub = extractAddressFromText(v); if (sub) take(sub); }
+        if (!out.name && /^(nom|name|dest|destinataire|client|customer)/i.test(k)) out.name = v.trim();
+        if (!out.phone && /^(tel|phone|mobile|gsm)/i.test(k) && /^\+?[\d\s.\-]{8,}$/.test(v)) out.phone = v.trim();
+      }
+    } catch {}
+  }
+  // 2) vCard
+  const fn = t.match(/^FN:(.+)$/mi); if (fn && !out.name) out.name = fn[1].trim();
+  const telv = t.match(/^TEL[^:]*:(.+)$/mi); if (telv && !out.phone) { const ph = telv[1].match(/\+?[\d\s.\-]{8,}/); if (ph) out.phone = ph[0].trim(); }
+  const adr = t.match(/^ADR[^:]*:(.*)$/mi);
+  if (adr && !out.street) {
+    const parts = adr[1].split(';').map((x) => x.trim()).filter(Boolean);
+    const cc = cpCityFrom(adr[1].replace(/;/g, ' '));
+    if (cc) { out.zip = cc.zip; out.city = cc.city; }
+    const st = parts.find((x) => RE_STREET.test(x)) || parts.find((x) => /\d/.test(x) && /[A-Za-zÀ-ÿ]{3}/.test(x) && !/\d{5}/.test(x));
+    if (st) out.street = String(st).replace(/[,\s]*(?:F[-\s]?)?\b\d{5}\b.*$/, '').trim();
+    const cityP = parts.find((x) => /^[A-Za-zÀ-ÖØ-öø-ÿ'’\- ]{3,}$/.test(x) && x !== out.name && !/^(france|fr)$/i.test(x));
+    if (cityP && !out.city) out.city = cityP.trim();
+  }
+  // 3) lignes « Clé: valeur »
+  const kv = (names) => { const m = t.match(new RegExp('(?:^|\\n)\\s*(?:' + names + ')\\s*[:=]\\s*([^\\n]{2,140})', 'i')); return m ? m[1].trim() : ''; };
+  if (!out.name) { const n = kv('nom(?: du destinataire)?|destinataire|client|soci[ée]t[ée]|name|recipient|company'); if (n && !RE_STREET.test(n)) out.name = n; }
+  if (!out.phone) { const p = kv('t[ée]l[ée]phone|t[ée]l\\.?|portable|mobile|phone|tel'); const ph = p.match(/\+?[\d\s.\-]{8,}/); if (ph) out.phone = ph[0].trim(); }
+  const em = t.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/); if (em) out.email = em[0];
+
+  const cleanStreet = (x) => String(x || '').replace(/[,\s]*(?:F[-\s]?)?\b\d{5}\b.*$/, '').replace(/[,;\s]+$/, '').trim();
+  let addrLine = kv('adresse(?: de livraison| de destination| destinataire| client)?|delivery address|ship[- ]?to address|address|addr');
+  if (!out.street && addrLine && RE_STREET.test(addrLine)) out.street = cleanStreet(addrLine.match(RE_STREET)[0]);
+  if (!out.street) { const sm = t.match(RE_STREET); if (sm) out.street = cleanStreet(sm[0]); }
+  let cc = cpCityFrom(addrLine) || cpCityFrom(t);
+  if (cc) { if (!out.zip) out.zip = cc.zip; if (!out.city) out.city = cc.city; }
+  if (!out.zip) { const z = t.match(/\b(?:F[-\s]?)?(\d{5})\b/); if (z && isValidFrenchCP(z[1])) out.zip = z[1]; }
+
+  if (!out.street && !out.zip && !out.name) return null;
+  out.fullAddress = [out.street, [out.zip, out.city].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  return out;
+}
+
+/** Vrai si le texte contient une adresse postale exploitable (rue ou CP+ville). */
+export function hasPostalAddress(raw) {
+  const a = extractAddressFromText(raw);
+  return Boolean(a && (a.street || a.zip));
+}
+
 export function looksLikeGepirLabel(text) {
   const t = normalizeGepir(text);
   return t.includes('[)>') && (t.includes(GEPIR_RS) || t.includes(GEPIR_GS));
@@ -605,7 +683,19 @@ export function parseLabelPayload(raw) {
     }
     if (!out.recipient.name && !out.recipient.street && !out.tracking) return null;
   }
+  /* Repli : certaines étiquettes portent l'adresse hors du segment 01 (bloc G03
+   * ou texte libre). On complète ce qui manque sans écraser le parsé structuré. */
   const r = out.recipient;
+  if (!r.street || !r.zip) {
+    const ex = extractAddressFromText(raw);
+    if (ex) {
+      if (!r.street && ex.street) r.street = ex.street;
+      if (!r.zip && ex.zip && isValidFrenchCP(ex.zip)) r.zip = ex.zip;
+      if (!r.city && ex.city) r.city = ex.city;
+      if (!r.phone && ex.phone) r.phone = ex.phone;
+      if (!r.email && ex.email) r.email = ex.email;
+    }
+  }
   const zipCity = r.zip && r.city ? `${r.zip} ${r.city}` : (r.city || '');
   out.fullAddress = [r.street, zipCity].filter(Boolean).join(', ');
   out.display = [r.company || r.name, r.address2, out.fullAddress].filter(Boolean).join(' — ');
