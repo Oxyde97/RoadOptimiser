@@ -80,6 +80,18 @@ const fakeGepir = '[)>01020064420\u241dGEOP\u241dG03\u241fSociete Test\u241f\u24
 const lg = parseLabelPayload(fakeGepir);
 ok('adresse récupérée hors segment 01', Boolean(lg && lg.fullAddress && /rue Carnot/i.test(lg.fullAddress) && lg.recipient.city === 'PAU'), JSON.stringify(lg && { a: lg.fullAddress, c: lg.recipient.city }));
 
+
+console.log('parseLabelPayload — étiquette Chronopost 2026 (01: rue/ville/nom, LV=suivi, XX=consignation)');
+const cpLabel = '[)>\x1e01\x1d02\x1d0064260\x1d901\x1d835\x1dXX118180844336\x1dGEOP\x1d19535803\x1d293\x1dLV0726139051\x1d1/1\x1d12.6KG\x1dN\x1d3 B Chemin Bielho Borde\x1dBUZY\x1d\x1dCEDRIC MORENO\x1d\x1e07\x1dG03\x1d0\x1d0\x1d0\x1d\x1f\x1fCEDRIC MORENO\x1f0101010101\x1f\x1f\x1fvv63g84lg020z75@marketplace.amazon.fr\x1f\x1f\x1f\x1d\x1d12.6KG\x1d\x1d\x1dLV0726139051\x1d\x1dN\x1dA\x1d\x1d0\x1d\x1d\x1e07\x1dS010\x1dDYADEM S.A.S\x1f247291075\x1fDYADEM S.A.S\x1f\x1fZ.A. N 1 DU PAPILLON\x1f185 RUE HENRI POTEZ\x1fPARCAY MESLAY\x1f37210\x1f250\x1d\x1e07\x1dD001011\x1d201026\x1dXX118180844JB\x1d7\x1d0\x1d\x1d\x1d0\x1d\x1d\x1e\x04';
+const cp = parseLabelPayload(cpLabel);
+ok('suivi = LV…', cp?.tracking === 'LV0726139051', JSON.stringify(cp?.tracking));
+ok('consignation XX…', cp?.consignment === 'XX118180844336');
+ok('nom destinataire (3e mot du 01)', cp?.recipient?.name === 'CEDRIC MORENO');
+ok('rue + CP + ville', cp?.recipient?.street === '3 B Chemin Bielho Borde' && cp?.recipient?.zip === '64260' && cp?.recipient?.city === 'BUZY', JSON.stringify(cp?.fullAddress));
+ok('poids + colis + date', cp?.weightKg === 12.6 && cp?.pieces === '1/1' && cp?.shipDateFR === '20/10/2026', JSON.stringify({ w: cp?.weightKg, p: cp?.pieces, d: cp?.shipDateFR }));
+ok('téléphone + email', cp?.recipient?.phone === '0101010101' && cp?.recipient?.email === 'vv63g84lg020z75@marketplace.amazon.fr');
+ok('fullAddress', cp?.fullAddress === '3 B Chemin Bielho Borde, 64260 BUZY', cp?.fullAddress);
+
 console.log('wasmReadAll (faux zxing-wasm)');
 const res = await wasmReadAll(new ImageData(10, 10));
 ok('formats:[] = tous', Array.isArray(lastOpts?.formats) && lastOpts.formats.length === 0);

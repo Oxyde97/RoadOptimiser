@@ -622,14 +622,21 @@ export function parseLabelPayload(raw) {
     if (head === '01') {
       const g = fields.slice(1).filter(Boolean);
       const m = seg.match(/X[A-Z]\d{9,}/);
-      if (m) out.tracking = m[0];
+      /* Chronopost : le n° de suivi imprimé est le « LV… » (10 chiffres) ;
+       * la référence XX… est la consignation. */
+      const lv = g.find((f) => /^[A-Z]{2}\d{10}$/.test(f));
+      if (lv) { out.tracking = lv; if (m) out.consignment = m[0]; }
+      else if (m) out.tracking = m[0];
       const zm = g.find((f) => /^00\d{5}$/.test(f));
       if (zm) out.recipient.zip = zm.slice(2, 7);
+      const pc = g.find((f) => /^\d+\/\d+$/.test(f));
+      if (pc) out.pieces = pc;
       const words = seg.split(GEPIR_GS).filter((f) => /[A-Za-z]{3}/.test(f) && !f.includes('GEOP'));
       if (words.length >= 3) {
         out.recipient.street = words[0];
         out.recipient.city = words[1];
-        out.recipient.company = words[words.length - 1];
+        if (words.length === 3) out.recipient.name = words[2];
+        else out.recipient.company = words[words.length - 1];
       }
       const kg = seg.match(/(\d+(?:[.,]\d+)?)KG/);
       if (kg) out.weightKg = Number(kg[1].replace(',', '.'));
@@ -696,8 +703,11 @@ export function parseLabelPayload(raw) {
       if (!r.email && ex.email) r.email = ex.email;
     }
   }
+  if (out.shipDate && /^\d{6}$/.test(out.shipDate)) {
+    out.shipDateFR = `${out.shipDate.slice(0, 2)}/${out.shipDate.slice(2, 4)}/20${out.shipDate.slice(4, 6)}`;
+  }
   const zipCity = r.zip && r.city ? `${r.zip} ${r.city}` : (r.city || '');
   out.fullAddress = [r.street, zipCity].filter(Boolean).join(', ');
-  out.display = [r.company || r.name, r.address2, out.fullAddress].filter(Boolean).join(' — ');
+  out.display = [r.name || r.company, r.address2, out.fullAddress].filter(Boolean).join(' — ');
   return out;
 }

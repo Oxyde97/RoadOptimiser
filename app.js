@@ -561,8 +561,13 @@ function fillStopFormFromScan(form, v) {
     if (noteI && !String(noteI.value).includes('N° de suivi')) {
       const bits = [
         `N° de suivi : ${label.tracking || info.cp || '—'}`,
+        label.consignment ? `Consignation : ${label.consignment}` : '',
+        label.itemRef && label.itemRef !== label.consignment ? `Réf. expéditeur : ${label.itemRef}` : '',
         label.orderRef ? `Réf. commande : ${label.orderRef}` : '',
         r.name ? `Destinataire : ${r.name}` : '',
+        label.pieces ? `Colis : ${label.pieces}` : '',
+        label.weightKg ? `Poids : ${label.weightKg} kg` : '',
+        label.shipDateFR ? `Expédié le : ${label.shipDateFR}` : '',
         r.address2 ? `Point dit : ${r.address2}` : '',
         label.bestBefore ? `DLC : ${label.bestBefore}` : '',
       ].filter(Boolean);

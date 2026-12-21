@@ -1004,51 +1004,60 @@ export function openScanner(stop, opts = {}) {
             .filter((f) => !supported.length || supported.includes(f));
           try { if (wanted.length) detector = new window.BarcodeDetector({ formats: wanted }); } catch { detector = null; }
         }
-        let busy = false, lastCrop = 0, lastNative = 0;
+        let busy = false, lastCrop = 0, lastNative = 0, lastOther = '', lastOtherAt = 0;
+        /* Une frame peut contenir PLUSIEURS codes (QR imprimante du carton, Code128
+         * de suivi, Aztec GEPIR). On classe tous les candidats : l'étiquette
+         * (GEPIR/GS1) gagne toujours ; les autres ne sont qu'un repli et ne
+         * doivent jamais interrompre la recherche de l'étiquette. */
         const loop = async () => {
           if (closed) return;
           if (!busy && video.readyState >= 2) {
             busy = true;
             try {
-              let found = null;
+              let best = null, otherPref = null, otherAny = null;
+              const consider = (list) => {
+                for (const c of list || []) {
+                  const text = normalizeScanText(c.text ?? c.rawValue ?? '');
+                  if (!text) continue;
+                  const k = classify(text);
+                  if (k === 'label' || k === 'gs1') { if (!best) best = { text, format: c.format || '' }; continue; }
+                  if (k === 'tracking' || (k === 'other' && hasPostalAddress(text))) { if (!otherPref) otherPref = { text, format: c.format || '' }; }
+                  else if (!otherAny) otherAny = { text, format: c.format || '' };
+                }
+              };
               // 1) natif (rapide) — peut lire plusieurs codes par frame
               if (detector && Date.now() - lastNative > 60) {
                 lastNative = Date.now();
-                try {
-                  const codes = await detector.detect(video);
-                  if (codes.length) {
-                    const b = pickBest(codes);
-                    found = { text: normalizeScanText(b.rawValue || b.text), format: b.format || '' };
-                  }
-                } catch {}
+                try { consider(await detector.detect(video)); } catch {}
               }
               // 2) zxing-wasm pleine résolution (tous formats, inversés inclus)
-              if (!found && wasm) {
+              if (!best && wasm) {
                 const frame = grabFrame(video, 0);
-                if (frame) {
-                  const list = await wasmReadAll(frame, { tryHarder: true, maxNumberOfSymbols: 8 });
-                  found = pickBestText(list);
-                }
+                if (frame) consider(await wasmReadAll(frame, { tryHarder: true, maxNumberOfSymbols: 8 }));
               }
               // 3) passe « petite Aztec » : tuile centre-droite 1:1 + cubique ×2
-              if (!found && wasm && Date.now() - lastCrop > 1100) {
+              if (!best && wasm && Date.now() - lastCrop > 1100) {
                 lastCrop = Date.now();
                 const vw = video.videoWidth || 0, vh = video.videoHeight || 0;
                 const crop = cropImageData1to1(video, vw, vh, [0.42, 0.22, 1.0, 0.95]);
                 const big = crop && keysCubicResize(crop, 2);
                 if (big) {
                   let list = await wasmReadAll(big, { tryHarder: true, maxNumberOfSymbols: 6 });
-                  found = pickBestText(list);
-                  if (!found && list.length === 0) {
+                  consider(list);
+                  if (!best && !list.length) {
                     list = await wasmReadAll(adaptiveBinImageData(big), { tryHarder: true, maxNumberOfSymbols: 6 });
-                    found = pickBestText(list);
+                    consider(list);
                   }
                 }
               }
-              if (found && found.text && !closed) {
-                const kind = classify(found.text);
-                if (kind === 'label' || kind === 'gs1') handle(found.text, found.format);
-                else onCode(found.text, found.format);
+              if (closed) { busy = false; return; }
+              if (best) handle(best.text, best.format);
+              else {
+                const other = otherPref || otherAny;
+                if (other && (other.text !== lastOther || Date.now() - lastOtherAt > 700)) {
+                  lastOther = other.text; lastOtherAt = Date.now();
+                  onCode(other.text, other.format);
+                }
               }
             } catch {}
             busy = false;
@@ -1132,21 +1141,28 @@ export function openScanner(stop, opts = {}) {
     try {
       const img = new Image();
       await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = url; });
-      /* 1) passe rapide zxing-wasm sur l'image (tous formats), 2) passe difficile
-       * (tuiles 1:1 + cubique Keys + seuil adaptatif) pour les petites Aztec. */
-      let hit = null;
+      /* 1) zxing-wasm pleine image (tous formats). 2) Si aucune étiquette :
+       * passe difficile (tuiles ×2/×3 + seuil adaptatif). 3) Sinon on choisit
+       * le meilleur code NON-étiquette : adresse > suivi > premier. */
+      let list = [];
       try {
         const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
         const sc = Math.min(1, 2400 / Math.max(iw, ih));
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(iw * sc); canvas.height = Math.round(ih * sc);
         canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        const list = await wasmReadAll(canvas, { tryHarder: true, maxNumberOfSymbols: 8 });
-        hit = list.find((c) => ['label', 'gs1'].includes(classify(c.text))) || list[0] || null;
+        list = await wasmReadAll(canvas, { tryHarder: true, maxNumberOfSymbols: 8 });
       } catch {}
+      const labelHit = list.find((c) => ['label', 'gs1'].includes(classify(c.text)));
+      let hit = labelHit || null;
       if (!hit) {
         const r = await hardDecodeSource(img, { isLabel: (t) => ['label', 'gs1'].includes(classify(t)), budgetMs: 12000 });
-        if (r) hit = { text: r.text, format: '' };
+        if (r?.label) hit = { text: r.text, format: '' };
+        else {
+          const cands = [...list];
+          if (r?.text) cands.push({ text: r.text, format: '' });
+          hit = cands.find((c) => hasPostalAddress(c.text)) || cands.find((c) => classify(c.text) === 'tracking') || cands[0] || null;
+        }
       }
       URL.revokeObjectURL(url);
       if (hit) handle(hit.text, hit.format);
