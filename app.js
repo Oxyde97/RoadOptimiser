@@ -284,6 +284,15 @@ function renderAll() {
 function renderStops() {
   const date = currentDate();
   const stops = state.stops.filter((s) => s.date === date);
+  if (serverScope && serverScope.noLink && auth.user && auth.user.role === 'driver') {
+    panel().innerHTML = `<div class="p-4 space-y-3">
+      <div class="rounded-xl bg-rose-50 border border-rose-300 p-4 text-rose-900">
+        <p class="font-extrabold text-sm"><i class="fa-solid fa-link-slash mr-1"></i>Compte non relié à un conducteur</p>
+        <p class="text-xs mt-1 leading-relaxed">Ta tournée est publiée, mais ce compte n’est rattaché à aucune fiche conducteur : elle ne peut donc pas s’afficher ici. Le dispatch doit ouvrir <b>Comptes → crayon « Modifier le compte »</b> et choisir la fiche conducteur (ou « Créer le conducteur avec ce nom »).</p>
+        <div class="mt-3"><button type="button" data-action="ws-repull" class="h-10 px-4 rounded-xl bg-rose-600 text-white text-xs font-bold"><i class="fa-solid fa-rotate mr-1"></i>Vérifier à nouveau</button></div>
+      </div></div>`;
+    return;
+  }
   if (serverScope && auth.user && auth.user.role === 'driver' && !stops.filter((s) => String(s.driverId) === serverScope.driverId).length) {
     panel().innerHTML = `<div class="p-4 space-y-3">
       <div class="rounded-xl bg-amber-50 border border-amber-300 p-4 text-amber-900">
@@ -1386,6 +1395,9 @@ async function driverPullWeek(opts = {}) {
     const from = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
     const r = await api('/my-week?from=' + from);
     if (!r.ok) return false;
+    /* Compte conducteur sans fiche liée : le serveur répond reason=no_driver_link. */
+    serverScope.noLink = r.data.reason === 'no_driver_link';
+    if (serverScope.noLink) serverScope.dates = {};
     const tours = (r.data.tours || []).sort((a, b) => a.date.localeCompare(b.date));
     let touched = 0;
     for (const t of tours) {
@@ -1406,7 +1418,11 @@ async function driverPullWeek(opts = {}) {
       if (target !== cur) { ensureDate(state, target); state.planning.activeDate = target; touched++; }
     }
     if (touched) { save(); renderAll(); if (!opts.silent && touched) toast('Tournées synchronisées.', 'ok', 2500); }
-    if (!tours.length && !opts.silent) toast('Aucune tournée publiée pour ce compte. Préviens le dispatch.', 'warn', 6000);
+    if (!tours.length && !opts.silent) {
+      toast(serverScope.noLink
+        ? 'Ce compte n’est relié à aucun conducteur : demande au dispatch de le lier (Comptes → Modifier).'
+        : 'Aucune tournée publiée pour ce compte. Préviens le dispatch.', 'warn', 7000);
+    }
     return true;
   } catch { return false; }
 }
@@ -1796,7 +1812,7 @@ async function loadUsers() {
         <p class="text-sm font-bold text-slate-800">${escapeHtml(u.name)}
           ${u.role === 'admin' ? '<span class="ml-1 text-[11px] font-bold text-amber-700 bg-amber-100 rounded px-1.5 py-0.5">ADMIN</span>' : ''}
           ${u.active ? '' : '<span class="ml-1 text-[11px] font-bold text-rose-700 bg-rose-100 rounded px-1.5 py-0.5">DÉSACTIVÉ</span>'}</p>
-        <p class="text-xs text-slate-500">${escapeHtml(u.email)}${u.driverRef ? ' · <i class="fa-solid fa-truck-fast text-brand-600"></i> ' + escapeHtml(driversById[u.driverRef] || 'conducteur supprimé') : ''}</p>
+        <p class="text-xs text-slate-500">${escapeHtml(u.email)}${u.driverRef ? ' · <i class="fa-solid fa-truck-fast text-brand-600"></i> ' + escapeHtml(driversById[u.driverRef] || 'conducteur supprimé') : (u.role === 'driver' ? ' · <span class="text-amber-600 font-bold"><i class="fa-solid fa-triangle-exclamation"></i> non relié à un conducteur — aucune tournée visible</span>' : '')}</p>
       </div>
       <div class="flex gap-1.5">
         <button type="button" data-action="acc-edit" data-id="${u.id}" data-name="${escapeHtml(u.name)}" class="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600" title="Modifier le compte (nom, e-mail, rôle, conducteur)"><i class="fa-solid fa-pen"></i></button>
