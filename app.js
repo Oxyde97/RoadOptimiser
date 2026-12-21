@@ -452,14 +452,16 @@ function renderStopsList() {
 /** Scan d'étiquette colis → commande pré-remplie (CP extrait + géocodé, n° de suivi conservé). */
 async function handleParcelScan(value) {
   const raw0 = String(value || '').trim();
-  const gepir = parseLabelPayload(raw0);
-  const gs1 = gepir ? null : parseGs1(raw0);
-  if (gepir?.tracking || gs1?.tracking) value = gepir?.tracking || gs1.tracking;
-  const info = parseParcelBarcode(value);
-  if (!info || !info.tracking) {
-    if (!raw0) { toast('Code illisible.', 'error'); return; }
-    const ex = extractAddressFromText(raw0);
-    if (ex && (ex.fullAddress || ex.name)) {
+  if (!raw0) { toast('Code illisible.', 'error'); return; }
+  const label = parseLabelPayload(raw0);
+  const gs1 = label ? null : parseGs1(raw0);
+  const ex = extractAddressFromText(raw0);
+  const rawTrack = label?.tracking || gs1?.tracking || '';
+  const info = rawTrack ? null : parseParcelBarcode(raw0);
+  const tracking = rawTrack || info?.tracking || '';
+  if (!tracking) {
+    /* Pas de n° de suivi : QR adresse / URL / vCard, sinon archivage en notes. */
+    if (ex && (ex.fullAddress || ex.name || ex.phone)) {
       const preset = { name: ex.name || 'Colis (QR adresse)', address: ex.fullAddress || '', notes: `Code scanné : ${raw0.slice(0, 300)}`, barcodes: [raw0.slice(0, 200)] };
       if (ex.phone) preset.phone = ex.phone;
       if (ex.email) preset.email = ex.email;
@@ -471,18 +473,42 @@ async function handleParcelScan(value) {
     openStopModal(null, null, { name: raw0.startsWith('http') ? 'Colis (QR lien)' : `Colis ${raw0.slice(0, 12)}`, notes: `Code scanné : ${raw0.slice(0, 300)}`, barcodes: [raw0.slice(0, 200)] });
     return;
   }
-  const cp = gepir?.recipient?.zip || gs1?.recipient?.zip || info.cp || null;
+  const r = label?.recipient || {};
+  const cp = r.zip || gs1?.recipient?.zip || ex?.zip || info?.cp || null;
   const preset = {
-    name: `Colis ${info.tracking.slice(-8)}`,
-    notes: `N° de suivi : ${info.raw}`,
-    barcodes: [...new Set([info.tracking, info.raw])],
+    name: r.name || r.company || ex?.name || `Colis ${tracking.slice(-8)}`,
+    notes: '',
+    barcodes: [...new Set([tracking, label?.consignment, label?.itemRef, raw0.slice(0, 200)].filter(Boolean))],
   };
-  if (cp) {
+  const phone = r.phone || ex?.phone; if (phone) preset.phone = phone;
+  const email = r.email || ex?.email; if (email) preset.email = email;
+  if (label?.weightKg) preset.weightKg = label.weightKg;
+  preset.notes = [
+    `N° de suivi : ${tracking}`,
+    label?.consignment ? `Consignation : ${label.consignment}` : '',
+    label?.itemRef && label.itemRef !== label.consignment ? `Réf. expéditeur : ${label.itemRef}` : '',
+    label?.orderRef ? `Réf. commande : ${label.orderRef}` : '',
+    r.name ? `Destinataire : ${r.name}` : '',
+    label?.pieces ? `Colis : ${label.pieces}` : '',
+    label?.weightKg ? `Poids : ${label.weightKg} kg` : '',
+    label?.shipDateFR ? `Expédié le : ${label.shipDateFR}` : '',
+    label?.bestBefore ? `DLC : ${label.bestBefore}` : '',
+  ].filter(Boolean).join('\n');
+  const addrFull = label?.fullAddress || ex?.fullAddress || '';
+  if (addrFull) {
+    preset.address = addrFull;
+    try {
+      const geo = await geocodeAddress(addrFull);
+      if (geo) preset.geo = { lat: geo.lat, lng: geo.lng, display: geo.display };
+    } catch {}
+  } else if (cp) {
     toast(`Code postal détecté : ${cp} — géocodage…`, 'info');
     try {
-      const geo = await geocode(cp);
+      const geo = await geocodeAddress(cp);
       if (geo) {
-        preset.address = `${cp} ${String(geo.display || '').split(',')[0]}`;
+        const parts = String(geo.display || '').split(',').map((x) => x.trim()).filter(Boolean);
+        const city = parts.find((x) => x !== cp && !/^\d{5}$/.test(x) && !/^France/i.test(x)) || '';
+        preset.address = [cp, city].filter(Boolean).join(' ');
         preset.geo = { lat: geo.lat, lng: geo.lng, display: geo.display };
       } else {
         preset.address = cp;
@@ -494,6 +520,13 @@ async function handleParcelScan(value) {
   openStopModal(null, null, preset);
 }
 
+/** Géocodage : un CP seul est ambigu hors France → on contraint la requête. */
+function geocodeAddress(q) {
+  const t = String(q || '').trim();
+  if (/^\d{5}$/.test(t)) return geocode(`${t} France`);
+  return geocode(t);
+}
+
 /** Géocodage du formulaire d'arrêt (champ adresse + lat/lng + libellé). */
 function geocodeStopForm(form, address) {
   if (!address) return;
@@ -501,7 +534,7 @@ function geocodeStopForm(form, address) {
   const addrI = form.querySelector('[data-address]'); const lab = form.querySelector('[data-geo-label]');
   if (!latI || Number(latI.value)) return;
   if (lab) lab.textContent = 'Géocodage en cours…';
-  geocode(address).then((geo) => {
+  geocodeAddress(address).then((geo) => {
     if (!geo) { if (lab) lab.textContent = 'Adresse introuvable — vérifiez la saisie.'; return; }
     latI.value = geo.lat; lngI.value = geo.lng;
     if (addrI && !addrI.value.trim()) addrI.value = address;
@@ -2307,7 +2340,9 @@ async function handlePanelClick(ev) {
     }
     case 'acc-selfpw': openSelfPwModal(); break;
     case 'scan-stop':
-      openScanner({ expectedCodes: [], barcodes: [] }, { onScan: (v) => { handleParcelScan(v); } });
+      /* Une étiquette contient plusieurs codes : on privilégie l'Aztec/GEPIR
+       * (adresse complète) ; le Code128 seul reste un repli après quelques secondes. */
+      openScanner({ expectedCodes: [], barcodes: [] }, { preferLabel: true, onScan: (v) => { handleParcelScan(v); } });
       break;
     case 'scan-into-stop': {
       const form = btn.closest('form');
