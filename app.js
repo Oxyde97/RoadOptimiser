@@ -148,7 +148,11 @@ function initMap() {
   }).addTo(map);
   markersLayer = window.L.layerGroup().addTo(map);
   routeLayer = window.L.layerGroup().addTo(map);
+  meLayer = window.L.layerGroup().addTo(map);
+  liveLayer = window.L.layerGroup().addTo(map);
   updateMap();
+  if (auth.user && auth.user.role === 'driver') { ensureDriverMapUI(); updateMeMarker(); }
+  else if (auth.user && auth.user.role === 'admin') refreshLiveMarkers(true);
 }
 
 function pinIcon(color, text, opts = {}) {
@@ -1354,6 +1358,7 @@ async function doLogout() {
 const SCOPE_BACKUP = 'roadoptimizur.v3.scopebak';
 const SCOPE_ACTIVE = 'roadoptimizur.v3.scopeactive';
 let serverScope = null; let tourPushTimer = null; let liveTimer = null; let posWatchId = null; let lastPos = null; let lastPosPushAt = 0; let driverSyncTimer = null; let lastEditAt = 0; let suppressPushUntil = 0;
+let mePos = null; let meLayer = null; let meCenteredOnce = false; let liveLayer = null; let liveMarkersLast = 0; let liveMarkersTimer = null;
 function fmtTimeFR(iso) { try { return new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }); } catch { return ''; } }
 async function enterDriverPlanner(user) {
   if (!auth.online) return false;
@@ -1371,9 +1376,16 @@ async function enterDriverPlanner(user) {
   applyRoleChrome();
   startPosWatch();
   showOnly('planner-view');
+  if (!map) initMap();
+  ensureDriverMapUI();
+  /* Mobile : la carte est repliée par défaut → on l'ouvre pour que le conducteur voie sa position. */
+  if (!document.body.classList.contains('map-open')) document.body.classList.add('map-open');
+  const mapToggleBtn = document.getElementById('btn-map-toggle');
+  if (mapToggleBtn) mapToggleBtn.setAttribute('aria-pressed', 'true');
   const okWeek = await driverPullWeek();
   if (!okWeek) toast('Connexion au serveur impossible — dernière version locale affichée.', 'warn', 6000);
   switchTab('stops');
+  setTimeout(() => { map?.invalidateSize(); updateMap(); updateMeMarker(); }, 80);
   setTimeout(() => { if (serverScope) serverScope.pushEnabled = true; }, 3000);
   if (!driverSyncTimer) driverSyncTimer = setInterval(() => { if (serverScope && !document.hidden) driverPullWeek({ silent: true }); }, 60000);
   document.addEventListener('visibilitychange', onDriverVisible);
@@ -1567,7 +1579,7 @@ function onLiveMessage(m) {
   }
   if (auth.user.role === 'admin' && !serverScope) {
     if (m.type === 'ws') { if (Date.now() - lastWsPushAt > 3000) scheduleRemoteWsPull(); return; }
-    if (m.type === 'tour' || m.type === 'status' || m.type === 'position') scheduleLiveRefresh();
+    if (m.type === 'tour' || m.type === 'status' || m.type === 'position') { scheduleLiveRefresh(); refreshLiveMarkers(); }
   }
 }
 liveChannel.on(onLiveMessage);
@@ -1614,13 +1626,106 @@ function answerEmptyTour(ok) { const fn = wsEmptyTourResolve; wsEmptyTourResolve
 function startPosWatch() {
   if (posWatchId != null || !('geolocation' in navigator) || !auth.online || (auth.user && auth.user.role !== 'driver')) return;
   posWatchId = navigator.geolocation.watchPosition((pos) => {
-    const now = Date.now(); const p = { lat: pos.coords.latitude, lng: pos.coords.longitude, speed: pos.coords.speed };
+    const now = Date.now();
+    const p = { lat: pos.coords.latitude, lng: pos.coords.longitude, speed: pos.coords.speed };
+    /* Position « moi » : affichée en direct sur la carte du conducteur. */
+    mePos = { ...p, accuracy: pos.coords.accuracy, at: new Date().toISOString() };
+    updateMeMarker();
+    if (!meCenteredOnce && map && !state.stops.some((x) => x.date === currentDate() && x.geo?.lat)) {
+      meCenteredOnce = true; try { map.setView([p.lat, p.lng], 15); } catch {}
+    }
     const moved = !lastPos || Math.hypot((p.lat - lastPos.lat) * 111, (p.lng - lastPos.lng) * 80) > 0.06;
     if ((moved || now - lastPosPushAt > 90000) && now - lastPosPushAt > 25000) {
       lastPosPushAt = now; lastPos = p;
       api('/position', { method: 'POST', body: { date: currentDate(), lat: p.lat, lng: p.lng, speed: p.speed } }).catch(() => {});
     }
-  }, () => {}, { enableHighAccuracy: true, maximumAge: 20000, timeout: 15000 });
+  }, (err) => {
+    if (err && err.code === 1) {
+      const chip = document.querySelector('[data-mypos]');
+      if (chip) chip.innerHTML = '<i class="fa-solid fa-location-slash mr-1 text-rose-600"></i>Localisation refusée — autorise l’accès à la position dans le navigateur';
+    }
+  }, { enableHighAccuracy: true, maximumAge: 20000, timeout: 15000 });
+}
+/** Marqueur « ma position » (conducteur) : point GPS exact + cercle de précision. */
+function updateMeMarker() {
+  if (!map || !meLayer) return;
+  meLayer.clearLayers();
+  const chip = document.querySelector('[data-mypos]');
+  if (!mePos) { if (chip) chip.textContent = 'Position en cours d’acquisition…'; return; }
+  const acc = Number(mePos.accuracy) || 0;
+  if (acc > 0) {
+    window.L.circle([mePos.lat, mePos.lng], { radius: Math.min(acc, 600), color: '#0ea5e9', weight: 1, fillColor: '#0ea5e9', fillOpacity: 0.12, interactive: false }).addTo(meLayer);
+  }
+  const icon = window.L.divIcon({
+    className: 'ro-me-marker',
+    html: '<div style="width:30px;height:30px;border-radius:50%;background:#0ea5e9;border:3px solid #fff;box-shadow:0 0 0 5px rgba(14,165,233,.22);display:flex;align-items:center;justify-content:center;color:#fff"><i class="fa-solid fa-location-arrow"></i></div>',
+    iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -16],
+  });
+  window.L.marker([mePos.lat, mePos.lng], { icon, zIndexOffset: 1200 })
+    .bindPopup(`<b>Ma position</b><br>${mePos.lat.toFixed(5)}, ${mePos.lng.toFixed(5)}${acc ? `<br>précision ±${Math.round(acc)} m` : ''}<br><span style="font-size:11px;color:#64748b">maj ${fmtTimeFR(mePos.at)}</span>`)
+    .addTo(meLayer);
+  if (chip) chip.innerHTML = `<i class="fa-solid fa-location-crosshairs mr-1 text-brand-600"></i>Ma position : ${mePos.lat.toFixed(5)}, ${mePos.lng.toFixed(5)}${acc ? ` (±${Math.round(acc)} m)` : ''} · maj ${fmtTimeFR(mePos.at)}`;
+}
+function centerOnMe() {
+  const go = (pos) => {
+    mePos = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy, at: new Date().toISOString() };
+    updateMeMarker();
+    if (map) map.setView([mePos.lat, mePos.lng], Math.max(map.getZoom() || 12, 15));
+  };
+  if (mePos) { if (map) map.setView([mePos.lat, mePos.lng], Math.max(map.getZoom() || 12, 15)); return; }
+  if (!('geolocation' in navigator)) { toast('Géolocalisation indisponible sur cet appareil.', 'error', 4500); return; }
+  toast('Recherche de ta position…', 'info', 3000);
+  navigator.geolocation.getCurrentPosition(go, () => toast('Localisation refusée par le navigateur.', 'error', 5000), { enableHighAccuracy: true, timeout: 12000 });
+}
+/** Chip « ma position » + bouton « Ma position » sur la carte du conducteur. */
+function ensureDriverMapUI() {
+  if (!auth.user || auth.user.role !== 'driver') return;
+  const shell = document.querySelector('.map-shell'); if (!shell) return;
+  if (!shell.querySelector('[data-mypos]')) {
+    const chip = document.createElement('div');
+    chip.setAttribute('data-mypos', '1');
+    chip.className = 'absolute top-2 left-2 z-[450] bg-white/95 border border-slate-200 rounded-lg shadow px-2 py-1 text-[11px] text-slate-700 max-w-[75%]';
+    chip.textContent = 'Position en cours d’acquisition…';
+    shell.appendChild(chip);
+  }
+  if (!shell.querySelector('[data-map-me-btn]')) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.setAttribute('data-map-me-btn', '1');
+    b.className = 'absolute bottom-3 left-3 z-[450] h-10 px-3 rounded-xl bg-white/95 border border-slate-200 shadow text-xs font-bold text-brand-700';
+    b.innerHTML = '<i class="fa-solid fa-location-crosshairs mr-1"></i>Ma position';
+    b.addEventListener('click', centerOnMe);
+    shell.appendChild(b);
+  }
+  updateMeMarker();
+}
+/** Positions des chauffeurs sur la carte admin (Suivi). */
+function updateLiveMarkers(list) {
+  if (!map || !liveLayer) return;
+  liveLayer.clearLayers();
+  const items = (list || []).filter((d) => d.position && Number.isFinite(Number(d.position.lat)) && Number.isFinite(Number(d.position.lng)));
+  for (const d of items) {
+    const col = (state.drivers.find((x) => x.id === d.driverId) || {}).color || '#0ea5e9';
+    const p = d.position;
+    const icon = window.L.divIcon({
+      className: 'ro-live-driver',
+      html: `<div style="width:34px;height:34px;border-radius:50%;background:${col};border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px"><i class="fa-solid fa-truck-fast"></i></div>`,
+      iconSize: [34, 34], iconAnchor: [17, 17], popupAnchor: [0, -18],
+    });
+    const spd = p.speed ? ` · ${Math.round(p.speed * 3.6)} km/h` : '';
+    window.L.marker([Number(p.lat), Number(p.lng)], { icon, zIndexOffset: 900 })
+      .bindPopup(`<div style="font-size:12px"><b>${escapeHtml(d.driverName || 'Conducteur')}</b><br>${d.done}/${d.total} arrêts${d.currentStop ? ' · en cours : ' + escapeHtml(d.currentStop) : ' · tournée terminée'}<br><span style="color:#64748b">GPS ${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}${spd} · maj ${p.at ? fmtTimeFR(p.at) : ''}</span></div>`)
+      .addTo(liveLayer);
+  }
+}
+async function refreshLiveMarkers(force = false) {
+  if (!auth.online || !auth.user || auth.user.role !== 'admin') return;
+  if (liveMarkersTimer) return;
+  if (!force && Date.now() - liveMarkersLast < 4000) return;
+  liveMarkersTimer = setTimeout(async () => {
+    liveMarkersTimer = null; liveMarkersLast = Date.now();
+    const r = await api('/live?date=' + encodeURIComponent(currentDate()));
+    if (r.ok) updateLiveMarkers(r.data.drivers || []);
+  }, force ? 60 : 500);
 }
 function stopPosWatch() { if (posWatchId != null && navigator.geolocation) { navigator.geolocation.clearWatch(posWatchId); posWatchId = null; } }
 function applyRoleChrome() {
@@ -1663,6 +1768,7 @@ async function refreshLiveCards() {
   const r = await api('/live?date=' + encodeURIComponent(currentDate()));
   if (!r.ok) { box.innerHTML = `<div class="text-sm text-rose-600">${escapeHtml(r.data && r.data.error || 'Serveur injoignable — ouvrez l’URL officielle HTTPS.')}</div>`; return; }
   const list = r.data.drivers || [];
+  updateLiveMarkers(list);
   if (!list.length) { box.innerHTML = '<div class="text-sm text-slate-500">Aucune tournée publiée pour cette date.</div>'; return; }
   box.innerHTML = list.map((d) => {
     const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
@@ -2440,6 +2546,7 @@ async function handlePanelClick(ev) {
     case 'publish-day': publishDay(); break;
     case 'fetch-retours': fetchRetours(); break;
     case 'ws-repull': driverPullWeek().then(renderAll); break;
+    case 'center-me': centerOnMe(); break;
     case 'acc-logout': doLogout(); break;
     case 'live-refresh': refreshLiveCards(); break;
     case 'live-export-csv': exportLiveCSV(); break;
